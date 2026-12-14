@@ -49,7 +49,7 @@ jobs:
           if [ -n "$stub" ]; then
             mkdir -p "$RUNNER_TEMP/stub-lib"
             : > "$RUNNER_TEMP/stub-lib/$stub"
-            echo "BAKU_LIB_DIR=$RUNNER_TEMP/stub-lib" >> "$GITHUB_ENV"
+            export BAKU_LIB_DIR="$RUNNER_TEMP/stub-lib"
           fi
           cargo check --locked -p ba-commands -p ba-daemon -p ba-bench --all-targets
       - name: Release planner fixtures (offline)
