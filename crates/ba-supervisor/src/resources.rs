@@ -224,7 +224,7 @@ fn linux_meminfo() -> Option<(u64, u64)> {
 
 #[cfg(target_os = "macos")]
 fn macos_memory() -> Option<(u64, u64)> {
-    use std::mem::{MaybeUninit, size_of};
+    use std::mem::size_of;
     // vm_statistics64: free + inactive + speculative pages are available for reuse
     // without pressure; purgeable pages are counted in free already on modern macOS.
     // SAFETY: `vm_statistics64_data_t` is a plain kernel-filled struct; the buffer is

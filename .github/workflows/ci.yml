@@ -4,6 +4,7 @@ name: CI
 # repository-controlled code never runs here with release credentials attached.
 on:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -36,6 +37,8 @@ jobs:
         run: cargo test --locked -p ba-protocol --test wire_version --test rs01_protocol
       - name: Supervisor (parking retention, journal, resources, receipt)
         run: cargo test --locked -p ba-supervisor
+      - name: Blender-linked crates compile (no SDK link)
+        run: cargo check --locked -p ba-commands -p ba-daemon -p ba-bench --all-targets
       - name: Release planner fixtures (offline)
         shell: bash
         run: bash tools/test-release-plan.sh
