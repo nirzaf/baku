@@ -201,7 +201,13 @@ installations start no farm services.
 At idle timeout a GPU-enabled session parks an eligible scene and exits.
 `ba-daemon --park-on-idle` opts a CPU-only session into this behavior.
 Other idle sessions shut down. `idle_shutdown_secs: 0` disables the timer.
-Save first: unparkable unsaved changes will be lost.
+
+Parked checkpoints are retained by host config `retention_mode` (default
+`project`): dirty/unsaved work is protected from TTL expiry and quota
+eviction, while clean saved checkpoints stay collectable. `scratch` keeps
+the previous all-eligible TTL behaviour. If a project checkpoint cannot be
+made, the session stays live in recovery-required state (see
+`session.info`) instead of exiting and losing the scene.
 
 `ba session.list` shows parked documents and quarantined manifests. Listing,
 closing and reading completed jobs do not wake a scene. Continue by id; an
@@ -209,8 +215,25 @@ explicit open/reset replaces the scene. A CPU-only wake of a GPU-enabled
 document reports `_recovery.warning`. A CPU-only document stays GPU-free.
 
 Checkpoints live in `<runtime>/sessions/logical/<id>/`. Waking releases
-the space. At the next park, expired checkpoints including unsaved edits
-are collected first (`parked_ttl_secs`, default 86400; 0 disables expiry).
-The `max_parked_bytes` limit (default 4294967296) evicts replaceable copies
-oldest first and protects unexpired unsaved changes. An expired name reports
-the eviction reason; explicitly open/reset it to start over.
+the space. At the next park, expired checkpoints are collected first
+(`parked_ttl_secs`, default 86400; 0 disables expiry; project-mode protected
+work is exempt). The `max_parked_bytes` limit (default 4294967296, a
+committed-payload budget) evicts replaceable copies oldest first and
+protects unsaved changes. An expired name reports the eviction reason;
+explicitly open/reset it to start over.
+
+### Reliability, capabilities and benchmarks
+
+- [Reliability](docs/reliability.md): protected recovery, guarded mutations
+  (`operation.id` / `expected_revision`, 24-hour replay, tombstones,
+  `session.operation` lookup), host-memory admission and render budgets with
+  bounded renderer cleanup.
+- [Capabilities](docs/capabilities.md): `ba doctor --json` reports what this
+  machine actually has — library presence vs. a loaded codec ABI vs. a
+  verified render are never conflated.
+- [Benchmarks](docs/benchmarks.md): `ba-bench` distributions (20 samples,
+  p50/p95) with recorded environment metadata and correctness-gated
+  comparisons (`--compare`).
+- An optional generated TypeScript SDK lives in
+  [`sdk/typescript/`](sdk/typescript/README.md); it is not required by the
+  Rust CLI or renderer.

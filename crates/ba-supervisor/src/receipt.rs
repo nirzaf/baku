@@ -166,11 +166,11 @@ pub fn lookup(root: &Path, key: &str) -> Result<Value, String> {
     if expires.is_some_and(|expires| expires <= now_secs()) {
         return found("expired", base);
     }
-    if let Some(id) = session {
-        if record["epoch"] != epoch(&dir, id)? {
-            base["reason"] = json!("session_closed");
-            return found("not_found", base);
-        }
+    if let Some(id) = session
+        && record["epoch"] != epoch(&dir, id)?
+    {
+        base["reason"] = json!("session_closed");
+        return found("not_found", base);
     }
     match record.get("result") {
         Some(result) => {

@@ -168,72 +168,6 @@ fn decorate_controls(mut spec: CommandSpec) -> CommandSpec {
     spec
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn has_prop(spec: &CommandSpec, key: &str) -> bool {
-        spec.params_schema["properties"]
-            .as_object()
-            .is_some_and(|props| props.contains_key(key))
-    }
-
-    #[test]
-    fn decoration_is_identical_on_both_lookup_paths() {
-        for name in [
-            "script.run",
-            "session.open",
-            "session.reset",
-            "render.frame",
-            "session.info",
-            "config.set",
-            "job.wait",
-        ] {
-            let fast = find_spec(name).unwrap_or_else(|| panic!("{name} in find_spec"));
-            let full = all_specs()
-                .into_iter()
-                .find(|s| s.name == name)
-                .unwrap_or_else(|| panic!("{name} in all_specs"));
-            assert_eq!(
-                has_prop(&fast, "operation"),
-                has_prop(&full, "operation"),
-                "{name}: operation decoration differs between lookup paths"
-            );
-            assert_eq!(
-                has_prop(&fast, "render_budget"),
-                has_prop(&full, "render_budget"),
-                "{name}: render_budget decoration differs between lookup paths"
-            );
-        }
-    }
-
-    #[test]
-    fn operation_only_decorates_scene_mutating_commands() {
-        for spec in all_specs() {
-            let decorated = has_prop(&spec, "operation");
-            assert_eq!(
-                decorated,
-                accepts_operation(&spec),
-                "{}: operation decoration {} eligibility",
-                spec.name,
-                if decorated { "exceeds" } else { "misses" }
-            );
-            assert_eq!(
-                has_prop(&spec, "render_budget"),
-                RENDER_BUDGET_COMMANDS.contains(&spec.name.as_str()),
-                "{}: render_budget decoration",
-                spec.name
-            );
-        }
-        // The named examples from the contract.
-        for name in ["script.run", "session.open", "session.reset"] {
-            assert!(has_prop(&find_spec(name).unwrap(), "operation"), "{name}");
-        }
-        assert!(!has_prop(&find_spec("config.set").unwrap(), "operation"));
-        assert!(!has_prop(&find_spec("session.info").unwrap(), "operation"));
-    }
-}
-
 /// Commands that can render on the GPU, and so take a GPU slot in GPU sessions (see
 /// `ba_commands::handlers::gpu`).
 pub const GPU_SLOT_COMMANDS: &[&str] = &["render.frame", "render.contact_sheet", "render.sequence"];
@@ -301,4 +235,70 @@ fn with_render_status(mut spec: CommandSpec) -> CommandSpec {
         );
     }
     spec
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn has_prop(spec: &CommandSpec, key: &str) -> bool {
+        spec.params_schema["properties"]
+            .as_object()
+            .is_some_and(|props| props.contains_key(key))
+    }
+
+    #[test]
+    fn decoration_is_identical_on_both_lookup_paths() {
+        for name in [
+            "script.run",
+            "session.open",
+            "session.reset",
+            "render.frame",
+            "session.info",
+            "config.set",
+            "job.wait",
+        ] {
+            let fast = find_spec(name).unwrap_or_else(|| panic!("{name} in find_spec"));
+            let full = all_specs()
+                .into_iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("{name} in all_specs"));
+            assert_eq!(
+                has_prop(&fast, "operation"),
+                has_prop(&full, "operation"),
+                "{name}: operation decoration differs between lookup paths"
+            );
+            assert_eq!(
+                has_prop(&fast, "render_budget"),
+                has_prop(&full, "render_budget"),
+                "{name}: render_budget decoration differs between lookup paths"
+            );
+        }
+    }
+
+    #[test]
+    fn operation_only_decorates_scene_mutating_commands() {
+        for spec in all_specs() {
+            let decorated = has_prop(&spec, "operation");
+            assert_eq!(
+                decorated,
+                accepts_operation(&spec),
+                "{}: operation decoration {} eligibility",
+                spec.name,
+                if decorated { "exceeds" } else { "misses" }
+            );
+            assert_eq!(
+                has_prop(&spec, "render_budget"),
+                RENDER_BUDGET_COMMANDS.contains(&spec.name.as_str()),
+                "{}: render_budget decoration",
+                spec.name
+            );
+        }
+        // The named examples from the contract.
+        for name in ["script.run", "session.open", "session.reset"] {
+            assert!(has_prop(&find_spec(name).unwrap(), "operation"), "{name}");
+        }
+        assert!(!has_prop(&find_spec("config.set").unwrap(), "operation"));
+        assert!(!has_prop(&find_spec("session.info").unwrap(), "operation"));
+    }
 }

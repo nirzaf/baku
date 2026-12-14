@@ -1002,6 +1002,8 @@ mod tests {
             cpu_renders: false,
             probe: || None,
             used: || None,
+            host_min_available_mib: 0,
+            host_probe: || None,
         };
         (settings, Tmp(dir))
     }

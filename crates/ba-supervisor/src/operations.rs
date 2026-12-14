@@ -180,11 +180,11 @@ impl OperationRecord {
 pub enum OpError {
     Validation(String),
     /// Same key, different command/params/expected revision.
-    Mismatch(OperationRecord),
+    Mismatch(Box<OperationRecord>),
     /// The key's retained result has expired (a tombstone remains).
-    Expired(OperationRecord),
+    Expired(Box<OperationRecord>),
     /// Execution began but no terminal outcome can be proven; never re-execute.
-    OutcomeUnknown(OperationRecord),
+    OutcomeUnknown(Box<OperationRecord>),
     /// Record/byte capacity cannot be reserved for a new key.
     Capacity(String),
     Io(String),
@@ -402,6 +402,7 @@ fn usage(directory: &Path) -> Result<(usize, u64), OpError> {
 /// left no provable terminal record refuses with [`OpError::OutcomeUnknown`]. Capacity
 /// is reserved before the intent is written: when the per-session record or byte budget
 /// is exhausted the caller gets [`OpError::Capacity`] before any effect.
+#[allow(clippy::too_many_arguments)] // root/session/incarnation locate the store; the rest bind identity
 pub fn begin(
     root: &Path,
     session: &str,
@@ -428,7 +429,7 @@ pub fn begin(
             return Err(OpError::Io(format!("invalid operation record for '{id}'")));
         }
         if !identity_matches(&record, command, params, expected_revision) {
-            return Err(OpError::Mismatch(record));
+            return Err(OpError::Mismatch(Box::new(record)));
         }
         if record.is_terminal() {
             if record
@@ -437,13 +438,13 @@ pub fn begin(
             {
                 tombstone(&mut record);
                 write_record(&path, &record)?;
-                return Err(OpError::Expired(record));
+                return Err(OpError::Expired(Box::new(record)));
             }
             return Ok(Begin::Replay(record));
         }
         match record.state.as_str() {
-            "expired" => return Err(OpError::Expired(record)),
-            "unknown" => return Err(OpError::OutcomeUnknown(record)),
+            "expired" => return Err(OpError::Expired(Box::new(record))),
+            "unknown" => return Err(OpError::OutcomeUnknown(Box::new(record))),
             // accepted/running with the lock now held by us: the previous owner
             // released it without a terminal record (crash, or a lost terminal write).
             // The outcome cannot be proven; reconcile conservatively to unknown.
@@ -451,7 +452,7 @@ pub fn begin(
                 record.state = "unknown".to_string();
                 record.updated_at = now_secs();
                 write_record(&path, &record)?;
-                return Err(OpError::OutcomeUnknown(record));
+                return Err(OpError::OutcomeUnknown(Box::new(record)));
             }
         }
     }

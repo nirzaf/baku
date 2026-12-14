@@ -801,12 +801,12 @@ fn check_manifest(dir: &Path, id: &str, manifest: &Manifest) -> Res<()> {
             manifest.state
         ));
     }
-    if let Some(mode) = &manifest.retention_mode {
-        if !matches!(mode.as_str(), "project" | "scratch") {
-            return Err(format!(
-                "INVALID_STATE: parked session '{id}' has unknown retention_mode '{mode}'"
-            ));
-        }
+    if let Some(mode) = &manifest.retention_mode
+        && !matches!(mode.as_str(), "project" | "scratch")
+    {
+        return Err(format!(
+            "INVALID_STATE: parked session '{id}' has unknown retention_mode '{mode}'"
+        ));
     }
     if !dir.join(&manifest.checkpoint).starts_with(dir) {
         return Err(format!(

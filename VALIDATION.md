@@ -169,3 +169,43 @@ native platform checks and live OptiX/Metal runs. Direct-LAN measurements
 do not establish private-relay performance, NAT path-change recovery or
 speedup on arbitrary workloads. External asset bundles and automatic
 live-actor reattachment after broker death remain outside this slice.
+
+## Reliability, capability and benchmark gates
+
+The upstream-audit change set adds gates beside the render gates above
+(contracts in [docs/reliability.md](docs/reliability.md),
+[docs/capabilities.md](docs/capabilities.md) and
+[docs/benchmarks.md](docs/benchmarks.md)):
+
+- `bash tools/test-release-plan.sh` — offline release-planner fixtures
+  (tag-fetch failures vs. a successful empty list, collisions, ref/SHA guards).
+- `cargo test --locked -p ba-supervisor --lib parking::` and `-p ba-daemon
+  --test parking` — project retention vs. scratch expiry, quota refusal
+  without deleting protected bytes, legacy-manifest migration.
+- `cargo test --locked -p ba-daemon --test mutation_operations` — operation
+  journal boundaries (replay, mismatch, crash-unknown, expiry tombstone,
+  capacity, concurrent duplicate) plus `Admitted` extraction.
+- `cargo test --locked -p ba-cli --test doctor` — passive report, truthful
+  unavailable states, `--require` exit codes, no daemon started.
+- `cargo test --locked -p ba-edit --test codec_availability` — loader states
+  in fresh processes (missing, relative, corrupt, wrong ABI, missing symbol,
+  valid fixture bundle).
+- Package smoke (`tools/package-smoke.sh` / `.ps1`) in secretless release
+  jobs against each extracted final archive: shipped-binary session, script,
+  save/reopen, small render verified by dimensions, MCP exchange, shutdown.
+  `tools/release-build.sh --verify-gates` runs only with its known-Python
+  positive-control artifact; synthetic checks are labelled as such.
+- SDK (from `sdk/typescript/`): `npm ci`, `npm run generate:check`,
+  `npm run typecheck`, `npm test` — deterministic generation, compile
+  fixtures, and tier-1 runtime tests against the real `ba` stdio process
+  (tier-2 daemon tests need a libbaku-equipped session).
+- Benchmarks: `cargo run --locked --release -p ba-bench -- --toy-only
+  --json --repeat 20` (GPU-free scope), `-- --toy-only --gpu --cycles`
+  only with a verified device, and `crates/ba-bench/fast` Tier A where its
+  Linux prerequisites exist. Distributions record raw samples with p50/p95
+  and full environment metadata; comparisons stay informational.
+
+Environment honesty: Blender/GPU-linked suites need the matching `libbaku`
+and device; where those are unavailable they are reported as not executed,
+never as passed. Compilation alone (including cross-target checks) is not
+native or GPU coverage.

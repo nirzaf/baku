@@ -109,10 +109,18 @@ pub fn measure_toy(
         }
         prop_us.push(t.elapsed().as_secs_f64() * 1_000_000.0);
     }
-    report.add(Metric::us("toy", "custom_prop_set", round3(median(prop_us))).at_most(1.0));
+    report.add(
+        Metric::us("toy", "custom_prop_set", round3(median(prop_us.clone())))
+            .with_samples(prop_us, 0)
+            .at_most(1.0),
+    );
 
     match median_ms(repeat, || eng.depsgraph_update().map(|_| ())) {
-        Ok(ms) => report.add(Metric::ms("toy", "depsgraph_update", round3(ms)).at_most(1.0)),
+        Ok((ms, samples)) => report.add(
+            Metric::ms("toy", "depsgraph_update", round3(ms))
+                .with_samples(samples, 0)
+                .at_most(1.0),
+        ),
         Err(e) => report.add(Metric::skipped("toy", "depsgraph_update", e)),
     }
 
@@ -122,8 +130,12 @@ pub fn measure_toy(
             inspect_bytes = s.len();
         })
     }) {
-        Ok(ms) => {
-            report.add(Metric::ms("toy", "scene_inspect", round3(ms)).at_most(0.5));
+        Ok((ms, samples)) => {
+            report.add(
+                Metric::ms("toy", "scene_inspect", round3(ms))
+                    .with_samples(samples, 0)
+                    .at_most(0.5),
+            );
             report.add(Metric::bytes(
                 "toy",
                 "scene_inspect_bytes",
@@ -189,14 +201,25 @@ pub fn measure_scene(
             }
         }
     }
+    // Warm distribution: the recorded first (cold) open is the excluded warm-up.
+    let warm_samples: Vec<f64> = open_samples.iter().skip(1).copied().collect();
+    let warm_count = warm_samples.len();
     report.add(
-        Metric::ms("scene", "open_scene", round3(median(open_samples.clone())))
-            .at_most(25.0)
-            .with_note(format!(
-                "warm median of {} opens; first open {:.1} ms (page-cache dependent)",
-                open_samples.len(),
-                first_open_ms
-            )),
+        Metric::ms(
+            "scene",
+            "open_scene",
+            round3(median(if warm_samples.is_empty() {
+                open_samples.clone()
+            } else {
+                warm_samples
+            })),
+        )
+        .with_samples(open_samples, 1)
+        .at_most(25.0)
+        .with_note(format!(
+            "warm median of {warm_count} opens; first open {:.1} ms (page-cache dependent)",
+            first_open_ms
+        )),
     );
     report.add(Metric::ms(
         "scene",
@@ -225,9 +248,11 @@ pub fn measure_scene(
         }
     }
     match prop_error {
-        None if !prop_us.is_empty() => {
-            report.add(Metric::us("scene", "custom_prop_set", round3(median(prop_us))).at_most(1.0))
-        }
+        None if !prop_us.is_empty() => report.add(
+            Metric::us("scene", "custom_prop_set", round3(median(prop_us.clone())))
+                .with_samples(prop_us, 0)
+                .at_most(1.0),
+        ),
         _ => report.add(Metric::skipped(
             "scene",
             "custom_prop_set",
@@ -236,7 +261,11 @@ pub fn measure_scene(
     }
 
     match median_ms(repeat, || eng.depsgraph_update().map(|_| ())) {
-        Ok(ms) => report.add(Metric::ms("scene", "depsgraph_update", round3(ms)).at_most(1.0)),
+        Ok((ms, samples)) => report.add(
+            Metric::ms("scene", "depsgraph_update", round3(ms))
+                .with_samples(samples, 0)
+                .at_most(1.0),
+        ),
         Err(e) => report.add(Metric::skipped("scene", "depsgraph_update", e)),
     }
 
@@ -246,8 +275,12 @@ pub fn measure_scene(
             inspect_bytes = s.len();
         })
     }) {
-        Ok(ms) => {
-            report.add(Metric::ms("scene", "scene_inspect", round3(ms)).at_most(0.5));
+        Ok((ms, samples)) => {
+            report.add(
+                Metric::ms("scene", "scene_inspect", round3(ms))
+                    .with_samples(samples, 0)
+                    .at_most(0.5),
+            );
             report.add(Metric::bytes(
                 "scene",
                 "scene_inspect_bytes",
@@ -378,7 +411,12 @@ pub fn measure_ipc(repeat: usize, report: &mut Report) {
     );
     match ipc_samples(&request, &small, iterations) {
         Ok(samples) => report.add(
-            Metric::us("ipc", "cli_daemon_round_trip", round3(median(samples)))
+            Metric::us(
+                "ipc",
+                "cli_daemon_round_trip",
+                round3(median(samples.clone())),
+            )
+            .with_samples(samples, 0)
                 .at_most(1500.0)
                 .with_note(format!(
                     "{iterations} length-prefixed request/response frames over a local socket pair (ba_protocol::transport)"
@@ -412,12 +450,16 @@ pub fn measure_ipc(repeat: usize, report: &mut Report) {
     let bytes = serde_json::to_vec(&large).map(|v| v.len()).unwrap_or(0);
     match ipc_samples(&request, &large, iterations.min(100)) {
         Ok(samples) => report.add(
-            Metric::us("ipc", "cli_daemon_round_trip_22kb", round3(median(samples))).with_note(
-                format!(
-                    "122-object response, {} bytes; no target (the 1.5 ms target is for session.ping)",
-                    crate::report::format_bytes(bytes as f64)
-                ),
-            ),
+            Metric::us(
+                "ipc",
+                "cli_daemon_round_trip_22kb",
+                round3(median(samples.clone())),
+            )
+            .with_samples(samples, 0)
+            .with_note(format!(
+                "122-object response, {} bytes; no target (the 1.5 ms target is for session.ping)",
+                crate::report::format_bytes(bytes as f64)
+            )),
         ),
         Err(e) => report.add(Metric::skipped("ipc", "cli_daemon_round_trip_22kb", e)),
     }
@@ -544,11 +586,16 @@ pub fn measure_cli_e2e(repeat: usize, report: &mut Report) {
         }
         if ok_all && !conn_samples.is_empty() {
             report.add(
-                Metric::ms("ipc", "fresh_conn_ping", round3(median(conn_samples)))
-                    .at_most(1.0)
-                    .with_note(format!(
-                        "{runs} fresh connect + session.ping + close against warm ba-daemon"
-                    )),
+                Metric::ms(
+                    "ipc",
+                    "fresh_conn_ping",
+                    round3(median(conn_samples.clone())),
+                )
+                .with_samples(conn_samples, 0)
+                .at_most(1.0)
+                .with_note(format!(
+                    "{runs} fresh connect + session.ping + close against warm ba-daemon"
+                )),
             );
         }
     }
@@ -578,7 +625,12 @@ pub fn measure_cli_e2e(repeat: usize, report: &mut Report) {
     }
     if cli_ok && !cli_samples.is_empty() {
         report.add(
-            Metric::ms("ipc", "cli_process_ping", round3(median(cli_samples)))
+            Metric::ms(
+                "ipc",
+                "cli_process_ping",
+                round3(median(cli_samples.clone())),
+            )
+            .with_samples(cli_samples, 0)
                 .at_most(1.5)
                 .with_note(format!(
                     "{runs} full `ba --session bench session.ping` process spawns against warm ba-daemon"
@@ -1021,7 +1073,8 @@ unsafe extern "C" fn count_progress(
     }
 }
 
-fn median_ms<F>(repeat: usize, mut f: F) -> Result<f64, String>
+/// Timed repetitions of `f`: the median and the raw samples behind it.
+fn median_ms<F>(repeat: usize, mut f: F) -> Result<(f64, Vec<f64>), String>
 where
     F: FnMut() -> Result<(), blender_sys::ShimError>,
 {
@@ -1032,7 +1085,8 @@ where
         f().map_err(|e| e.to_string())?;
         samples.push(elapsed_ms(t));
     }
-    Ok(median(samples))
+    let value = median(samples.clone());
+    Ok((value, samples))
 }
 
 pub fn median(mut samples: Vec<f64>) -> f64 {

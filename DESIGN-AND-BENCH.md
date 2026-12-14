@@ -16,8 +16,11 @@ test adapters depend on the command layer.
 
 ## Build and use
 
-Prebuilt **movie codecs ship on Linux x86-64 only**. Project editing and
-history do not load them. For movie work on macOS or Windows, supply a
+Prebuilt **movie codecs are built for Linux x86-64 and macOS arm64** by the
+release pipeline (development-only until a release containing them exists;
+`ba doctor` reports what the running process can actually load). Windows
+packages ship no bundle. Project editing and
+history do not load them. For movie work without a bundle, supply a
 matching `libba_media.dylib` or `ba_media.dll` through an absolute
 `BAKU_EDIT_LIB_DIR`, or build and verify the movie on Linux x86-64.
 The build script supports Linux and macOS, not Windows. Linux x86-64 CI

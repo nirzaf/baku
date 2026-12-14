@@ -53,7 +53,7 @@ struct Actor {
 
 enum JournalStart {
     Plain,
-    Pending(ba_supervisor::operations::PendingOp),
+    Pending(Box<ba_supervisor::operations::PendingOp>),
     Replay(Result<Value, CommandError>),
 }
 
@@ -185,8 +185,7 @@ impl Actor {
 
     fn check_revision_guard(&self, expected: &str) -> Result<(), CommandError> {
         self.state.check_expected_revision(expected).map_err(|why| {
-            let validation = why.starts_with("VALIDATION_ERROR");
-            let error = if validation {
+            if why.starts_with("VALIDATION_ERROR") {
                 CommandError::new(ErrorCode::ValidationError, why)
             } else {
                 CommandError::new(
@@ -198,8 +197,7 @@ impl Actor {
                     "expected_revision": expected,
                     "actual_revision": self.state.public_revision(),
                 }))
-            };
-            error
+            }
         })
     }
 
@@ -274,7 +272,7 @@ impl Actor {
                             }),
                         )
                     })?;
-                Ok(JournalStart::Pending(pending))
+                Ok(JournalStart::Pending(Box::new(pending)))
             }
         }
     }
@@ -355,7 +353,7 @@ impl Actor {
         }
         let journal = match self.journal_start(admitted, None) {
             Ok(JournalStart::Plain) => None,
-            Ok(JournalStart::Pending(pending)) => Some(pending),
+            Ok(JournalStart::Pending(pending)) => Some(*pending),
             Ok(JournalStart::Replay(outcome)) => {
                 self.state.extensions_project = prev_ext;
                 let elapsed = started.elapsed().as_secs_f64() * 1000.0;
@@ -459,7 +457,7 @@ impl Actor {
                                 &mut self.config,
                                 &self.specs,
                             );
-                            match self.journal_finish(pending, &result) {
+                            match self.journal_finish(*pending, &result) {
                                 Ok(()) => result,
                                 Err(error) => Err(error),
                             }

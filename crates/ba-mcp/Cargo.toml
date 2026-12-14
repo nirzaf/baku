@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "ba-sdk-schema"
+path = "src/bin/ba-sdk-schema.rs"
+
 [features]
 farm = ["ba-protocol/farm", "ba-supervisor/farm"]
 

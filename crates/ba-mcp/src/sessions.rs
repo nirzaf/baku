@@ -134,7 +134,7 @@ fn strip_operation_id(params: &mut Value) {
 /// receipt from the supervisor store by session id, without taking locks, creating
 /// directories or touching a daemon. Shared shape with the daemon's live control
 /// plane (same supervisor lookup functions).
-fn operation_call(
+pub(crate) fn operation_call(
     base: &SessionClientOptions,
     spec: &CommandSpec,
     object: &mut serde_json::Map<String, Value>,

@@ -20,6 +20,8 @@ pub struct Args {
     pub out_dir: Option<PathBuf>,
     /// Set by the internal child-process init probe.
     pub init_probe: Option<bool>,
+    /// Compare two recorded JSON reports (baseline, candidate) instead of measuring.
+    pub compare: Option<(PathBuf, PathBuf)>,
     pub help: bool,
 }
 
@@ -40,6 +42,7 @@ impl Default for Args {
             scene: None,
             out_dir: None,
             init_probe: None,
+            compare: None,
             help: false,
         }
     }
@@ -83,6 +86,16 @@ pub fn parse(raw: &[String]) -> Result<Args, String> {
                     .ok_or_else(|| "--out-dir needs a path".to_string())?;
                 args.out_dir = Some(PathBuf::from(value));
                 i += 1;
+            }
+            "--compare" => {
+                let baseline = raw
+                    .get(i + 1)
+                    .ok_or_else(|| "--compare needs BASELINE_JSON CANDIDATE_JSON".to_string())?;
+                let candidate = raw
+                    .get(i + 2)
+                    .ok_or_else(|| "--compare needs BASELINE_JSON CANDIDATE_JSON".to_string())?;
+                args.compare = Some((PathBuf::from(baseline), PathBuf::from(candidate)));
+                i += 2;
             }
             "--init-probe" => {
                 let value = raw
@@ -162,6 +175,8 @@ OPTIONS:
     --keep             do not remove the default output directory
     --no-probe         skip the child-process init probes
     --strict           exit 2 if any measured metric misses its target
+    --compare A B      compare two recorded --json reports (correctness gates
+                       first; timing deltas are informational only)
     -h, --help         show this help
 
 Each metric's target is set where it is measured. Renders are tiny (320x180, 4 samples)
@@ -243,6 +258,16 @@ mod tests {
         );
         assert!(parse(&argv(&["--init-probe", "maybe"])).is_err());
         assert!(parse(&argv(&["--init-probe"])).is_err());
+    }
+
+    #[test]
+    fn compare_parses_two_paths() {
+        let args = parse(&argv(&["--compare", "base.json", "cand.json"])).unwrap();
+        assert_eq!(
+            args.compare,
+            Some((PathBuf::from("base.json"), PathBuf::from("cand.json")))
+        );
+        assert!(parse(&argv(&["--compare", "only.json"])).is_err());
     }
 
     #[test]

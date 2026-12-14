@@ -47,7 +47,7 @@ pub(crate) enum ActorMsg {
     /// Run an admitted command on the actor thread and answer on `reply`.
     Dispatch {
         req: Box<Request>,
-        admitted: Admitted,
+        admitted: Box<Admitted>,
         reply: Sender<Response>,
         /// Set when the request's client disconnects before the reply.
         gone: Arc<AtomicBool>,
@@ -792,7 +792,7 @@ fn connection_loop(
                 let actor_gone = tx
                     .send(ActorMsg::Dispatch {
                         req: Box::new(req),
-                        admitted,
+                        admitted: Box::new(admitted),
                         reply: reply_tx,
                         gone: Arc::clone(&gone),
                         scene_replace,
@@ -1232,7 +1232,7 @@ fn submit_job(
     {
         let identity = ba_supervisor::operations::identity_matches(
             &record,
-            &admitted_ref.cmd(),
+            admitted_ref.cmd(),
             admitted_ref.params(),
             operation.expected_revision.as_deref(),
         );

@@ -502,6 +502,15 @@ fn job_accepted_schema() -> Value {
     })
 }
 
+/// The full output schema for one command, job-acceptance branch included, for
+/// SDK generation (`ba-sdk-schema`). This is the one Rust definition of the
+/// acceptance/result union: `tools/list` compacts it (`OUTPUT_MAX_DEPTH`), and
+/// SDK types are generated from this helper plus the full `params_schema`,
+/// never by deriving from the compacted `tools/list` projection.
+pub fn full_output_schema(spec: &CommandSpec) -> Value {
+    output_schema(spec)
+}
+
 /// The MCP outputSchema of a command: its registry result schema projected like
 /// [`input_schema`], never stricter, so every result the daemon's result_schema
 /// accepts validates here and is the tool's `structuredContent` as it is.

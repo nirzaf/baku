@@ -34,6 +34,39 @@ jobs:
         run: cargo test --locked -p ba-protocol -p ba-spec -p ba-imaging -p ba-frames -p ba-ext -p ba-edit
       - name: Wire stability
         run: cargo test --locked -p ba-protocol --test wire_version --test rs01_protocol
+      - name: Supervisor (parking retention, journal, resources, receipt)
+        run: cargo test --locked -p ba-supervisor
       - name: Release planner fixtures (offline)
         shell: bash
         run: bash tools/test-release-plan.sh
+
+  sdk:
+    name: TypeScript SDK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: sdk/typescript
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: 1.100.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: sdk/typescript/package-lock.json
+      - name: The ba binary the tier-1 runtime tests spawn
+        working-directory: .
+        run: |
+          cargo build --locked -p ba-cli
+          echo "BAKU_SDK_TEST_BA=$PWD/target/debug/ba" >> "$GITHUB_ENV"
+      - name: Install pinned dependencies
+        run: npm ci
+      - name: Clean-tree regeneration check
+        run: npm run generate:check
+      - name: Typecheck sources and compile fixtures
+        run: npm run typecheck
+      - name: Tests (tier-1 runtime tests fail here without the ba binary)
+        run: npm test

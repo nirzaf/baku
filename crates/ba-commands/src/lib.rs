@@ -344,8 +344,8 @@ impl HandlerRegistry {
         let (_, mut params) = handlers::jobs::extract_job_options(&clean_params);
         // Operation and render-budget controls are validated and extracted here, before
         // queueing, so neither ever reaches a handler or Blender as a scene parameter.
-        let operation = extract_operation(&spec, &mut params)?;
-        let render_budget = extract_render_budget(&spec, &mut params)?;
+        let operation = extract_operation(spec, &mut params)?;
+        let render_budget = extract_render_budget(spec, &mut params)?;
         Ok(Admitted {
             cmd: cmd.to_string(),
             params,
