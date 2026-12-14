@@ -166,6 +166,11 @@ fn handle_info(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
         "registered_commands": ctx.registered_commands.len(),
         "commands": ctx.registered_commands,
         "dirty": ctx.state.dirty,
+        "retention_mode": ctx.state.retention_mode.as_str(),
+        "scene_generation": ctx.state.scene_generation,
+        "scene_revision": ctx.state.public_revision(),
+        "recovery_state": if ctx.state.recovery_required { "required" } else { "normal" },
+        "recovery_reason": ctx.state.recovery_reason,
         "filepath": filepath,
         "current_snapshot": ctx.state.current_snapshot,
         "snapshots_count": ctx.state.snapshots.len(),
@@ -710,9 +715,30 @@ fn handle_shutdown(ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Valu
     Ok(json!({"bye": true, "session_id": ctx.state.session_id, "pid": std::process::id()}))
 }
 
+/// `session.operation` fallback for in-process use. Live daemon requests are answered
+/// earlier, on the control plane, from the supervisor store (which knows the runtime
+/// root this context does not carry); this handler only proves the command exists and
+/// reports the live generation. It never invents a record: with no journal attached,
+/// the honest answer is `not_found` with the current generation.
+fn handle_operation(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    let id = params.get("id").and_then(Value::as_str).unwrap_or_default();
+    let scope = params
+        .get("scope")
+        .and_then(Value::as_str)
+        .unwrap_or("mutation");
+    Ok(json!({
+        "id": id,
+        "scope": scope,
+        "status": "not_found",
+        "current_generation": ctx.state.scene_generation,
+        "result_state_recovered": false,
+    }))
+}
+
 pub fn register(reg: &mut HandlerRegistry) {
     reg.register("session.ping", handle_ping);
     reg.register("session.info", handle_info);
+    reg.register("session.operation", handle_operation);
     reg.register("session.reset", handle_reset);
     reg.register("session.open", handle_open);
     reg.register("session.save", handle_save);

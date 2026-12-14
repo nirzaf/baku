@@ -123,7 +123,8 @@ const CREATING_COMMANDS: [&str; 2] = ["session.open", "session.reset"];
 /// Commands that need an existing session ([ToolPolicy::Existing]): DESIGN.md §3's audit
 /// table, exhaustive for the registry. `asset.import` joins it when `origin/no-python` lands;
 /// until then an unlisted name already fails closed to this policy.
-const EXISTING_COMMANDS: [&str; 32] = [
+const EXISTING_COMMANDS: [&str; 33] = [
+    "session.operation",
     "session.ping",
     "session.info",
     "session.save",
@@ -499,6 +500,15 @@ fn job_accepted_schema() -> Value {
         "properties": {"background": {"const": true}, "job_id": {"type": "string"}},
         "required": ["background", "job_id"]
     })
+}
+
+/// The full output schema for one command, job-acceptance branch included, for
+/// SDK generation (`ba-sdk-schema`). This is the one Rust definition of the
+/// acceptance/result union: `tools/list` compacts it (`OUTPUT_MAX_DEPTH`), and
+/// SDK types are generated from this helper plus the full `params_schema`,
+/// never by deriving from the compacted `tools/list` projection.
+pub fn full_output_schema(spec: &CommandSpec) -> Value {
+    output_schema(spec)
 }
 
 /// The MCP outputSchema of a command: its registry result schema projected like

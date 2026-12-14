@@ -254,7 +254,7 @@ fn validator_variants_maps_and_tuples() {
 fn catalog_has_expected_core_commands() {
     let names = registry().names();
     for (prefix, expected) in [
-        ("session.", 6usize),
+        ("session.", 7usize),
         ("snapshot.", 3),
         ("scene.", 4),
         ("config.", 2),

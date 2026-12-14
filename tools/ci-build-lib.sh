@@ -85,8 +85,14 @@ BLENDER_SRC_ROOT="$src" BLENDER_DIR="$src/blender" BLENDER_LIBDIR="$libs" \
 # whose required libraries/ABI exports are not there, fails here instead of in the release gate.
 BAKU_SCAN_ONLY=1 BAKU_LIB_DIR="$install" "$here/build-blender.sh"
 
-# The Linux release's source tree (including the pinned codec archives)
-# is removed before the Rust binaries build. Link the opt-in SDK here.
-if [ "$platform" = linux_x64 ]; then
-  BAKU_EDIT_FFMPEG="$libs/ffmpeg" "$here/build-edit-codecs.sh" "$install/edit"
-fi
+# The release source tree (including the pinned codec archives) is removed before the Rust
+# binaries build. Link the opt-in native edit codec bundle here, before the pinned SDK goes:
+# lib/edit/libba_media.so on Linux, lib/edit/libba_media.dylib on macOS (the builder's Darwin
+# case already exists; Windows ships no bundle and reports the capability unavailable). The
+# bundle is validated after packaging by the codec/masters suites and the package smoke, so a
+# missing or invalid bundle fails the package job instead of shipping silently.
+case "$platform" in
+  linux_x64|macos_arm64)
+    BAKU_EDIT_FFMPEG="$libs/ffmpeg" "$here/build-edit-codecs.sh" "$install/edit"
+    ;;
+esac

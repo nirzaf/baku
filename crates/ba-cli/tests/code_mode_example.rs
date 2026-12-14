@@ -24,6 +24,7 @@ use std::process::Command;
 
 const EXAMPLE: &str = "crates/ba-cli/tests/fixtures/code-mode-shots.js";
 const SHELL_EXAMPLE: &str = "crates/ba-cli/tests/fixtures/code-mode-shots-shell.js";
+const LIFECYCLE: &str = "crates/ba-cli/tests/fixtures/code-mode-lifecycle.js";
 #[cfg(unix)]
 const RUNNER: &str = "crates/ba-cli/tests/fixtures/run-code-mode.mjs";
 
@@ -260,6 +261,9 @@ fn example_calls_match_the_tools() {
     let shell = repo_file(SHELL_EXAMPLE);
     let calls = check_calls(&shell_calls(&shell, &registry), SHELL_EXAMPLE, &registry);
     assert!(calls >= 15, "parsed only {calls} calls in {SHELL_EXAMPLE}");
+    let lifecycle = repo_file(LIFECYCLE);
+    let calls = check_calls(&tool_calls(&lifecycle), LIFECYCLE, &registry);
+    assert!(calls >= 6, "parsed only {calls} calls in {LIFECYCLE}");
 }
 
 #[test]
@@ -396,6 +400,32 @@ fn example_runs_through_ba_mcp() {
     if let Some(result) = run_example(EXAMPLE, false, "mcp") {
         check_result(&result);
     }
+}
+
+#[test]
+#[cfg(unix)]
+fn lifecycle_example_runs_through_ba_mcp() {
+    let Some(result) = run_example(LIFECYCLE, false, "lifecycle") else {
+        return;
+    };
+    let names = result["names"].as_array().unwrap();
+    assert!(names.iter().any(|n| n == "Hero"), "{result}");
+    assert!(result["saved_bytes"].as_u64().unwrap_or(0) > 0, "{result}");
+    assert!(
+        result["reopened_objects"].as_u64().unwrap_or(0) >= 3,
+        "reopen sees the saved scene: {result}"
+    );
+    assert_eq!(
+        result["after_objects"], result["reopened_objects"],
+        "{result}"
+    );
+    assert_eq!(result["render"]["width"], 64, "{result}");
+    assert_eq!(result["render"]["height"], 64, "{result}");
+    let png = PathBuf::from(result["render"]["path"].as_str().unwrap());
+    assert!(png.is_file(), "{result}");
+    let exported = PathBuf::from(result["export_path"].as_str().unwrap());
+    assert!(exported.is_file(), "{result}");
+    let _ = std::fs::remove_dir_all(png.parent().unwrap());
 }
 
 #[test]

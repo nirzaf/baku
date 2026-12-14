@@ -23,8 +23,13 @@ base=$(awk '/^\[workspace\.package\]/ { p = 1; next } /^\[/ { p = 0 } p && /^ver
 semver='^[0-9]+\.[0-9]+\.[0-9]+$'
 [[ "$base" =~ $semver ]] || die "Cargo.toml's [workspace.package] version must be X.Y.Z, not '$base'."
 
-latest=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --paginate --jq '.[].ref' 2>/dev/null |
-  sed -n 's|^refs/tags/v||p' | grep -E "$semver" | sort -t. -k1,1n -k2,2n -k3,3n | tail -1 || true)
+# Capture the API status separately from parsing: a failed tag lookup (401/429/503, or partial
+# output followed by failure) must never read as a successful empty tag list, which would fall
+# back to Cargo.toml's version below. Only a successful empty response means "no tags yet".
+tag_refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --paginate --jq '.[].ref' 2>/dev/null) ||
+  die "Could not list tags; refusing to plan a release without a verified tag list."
+latest=$(printf '%s\n' "$tag_refs" | sed -n 's|^refs/tags/v||p' | grep -E "$semver" |
+  sort -t. -k1,1n -k2,2n -k3,3n | tail -1 || true)
 
 bump() {
   local major minor patch

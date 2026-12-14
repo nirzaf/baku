@@ -284,6 +284,7 @@ pub struct JobScope {
     pub job_id: String,
     pub cancel: Arc<AtomicBool>,
     emit: Arc<dyn Fn(ProgressEvent) + Send + Sync>,
+    budget_sink: Option<std::sync::Arc<dyn Fn(Value) + Send + Sync>>,
     frame_plan: Option<FramePlan>,
     frames_done: AtomicI32,
     total_frames: AtomicI32,
@@ -303,6 +304,7 @@ impl JobScope {
             job_id: job_id.into(),
             cancel,
             emit: Arc::new(emit),
+            budget_sink: None,
             frame_plan: None,
             frames_done: AtomicI32::new(0),
             total_frames: AtomicI32::new(0),
@@ -369,6 +371,21 @@ impl JobScope {
             Ordering::Relaxed,
         );
         self.emit_now(stage);
+    }
+
+    /// Sink for author-side render budget status (phase, queued/active time, last
+    /// progress, effective limits) destined for the daemon job record, outside the
+    /// frozen ProgressEvent wire shape.
+    pub fn with_budget_sink(mut self, sink: impl Fn(Value) + Send + Sync + 'static) -> Self {
+        self.budget_sink = Some(std::sync::Arc::new(sink));
+        self
+    }
+
+    /// Record one author-side render budget status snapshot for the job record.
+    pub fn record_budget_status(&self, status: Value) {
+        if let Some(sink) = &self.budget_sink {
+            sink(status);
+        }
     }
 
     /// Publish a coarse lifecycle stage (`running`, `warming`, `cancelling`, ...).

@@ -710,6 +710,37 @@ impl McpServer {
                 },
             });
         }
+        // session.operation is answered from the durable stores before any
+        // lifecycle routing, in this initialized per-session mode too: querying
+        // a dead or parked session must not start, wake or reset it (and must
+        // not need a daemon binary at all).
+        if command == "session.operation" {
+            let options = self
+                .routing
+                .clone()
+                .unwrap_or_else(|| SessionClientOptions {
+                    session_id: self.current_session().to_string(),
+                    ..SessionClientOptions::default()
+                });
+            let mut object = match arguments {
+                Value::Object(object) => object,
+                _ => {
+                    return Ok(tool_error_result(
+                        &ClientError::new("VALIDATION_ERROR", "Expected arguments object"),
+                        Some(&spec.name),
+                    ));
+                }
+            };
+            object
+                .entry("session".to_string())
+                .or_insert_with(|| json!(self.current_session()));
+            return Ok(
+                match sessions::operation_call(&options, &spec, &mut object) {
+                    Ok(reply) => format_tool_result(&spec, &reply.value, true),
+                    Err(error) => tool_error_result(&error, Some(&spec.name)),
+                },
+            );
+        }
         let client = self.client.as_mut().expect("legacy client");
         let job_id = arguments
             .get("job_id")

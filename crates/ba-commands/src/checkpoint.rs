@@ -168,6 +168,11 @@ fn save_into(
         // The scene's Freestyle trust is the scene's, not the process's: a parked session keeps
         // it, and a restore applies it instead of granting it.
         "freestyle_scripts_trusted": state.freestyle_scripts_trusted,
+        // Retention mode captured for this logical session and the public scene
+        // generation/revision a verified exact wake must preserve (see SessionState).
+        "retention_mode": state.retention_mode.as_str(),
+        "scene_generation": state.scene_generation,
+        "scene_revision": state.scene_revision,
         "frame": identity.frame,
         "scene": identity.scene,
         "view_layer": identity.view_layer,
@@ -280,6 +285,32 @@ pub fn restore(
         .unwrap_or(false);
     engine.freestyle_set_allow_scripts(state.freestyle_scripts_trusted);
     state.command_count = meta_u64(fields, "command_count")?;
+    // A verified checkpoint restore is exact continuity: the captured retention mode
+    // and the public generation/revision carry over, so a host-default change since
+    // the park cannot downgrade this session and guarded clients keep their tokens.
+    // Older metadata without them keeps the mode captured at this process's start
+    // (the current host mode: migration) and the freshly minted generation.
+    if let Some(mode) = fields
+        .get("retention_mode")
+        .and_then(Value::as_str)
+        .and_then(ba_protocol::RetentionMode::parse)
+    {
+        state.retention_mode = mode;
+    }
+    if let Some(generation) = fields
+        .get("scene_generation")
+        .and_then(Value::as_str)
+        .filter(|generation| {
+            ba_supervisor::operations::Revision::parse(&format!("{generation}:0")).is_ok()
+        })
+    {
+        state.scene_generation = generation.to_string();
+        state.scene_revision = fields
+            .get("scene_revision")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+    }
+    state.clear_recovery();
     // Snapshot blobs, parents, order, current, sequence and digests, back under the new scratch dir.
     state.load_snapshots(dir, snapshots)?;
 

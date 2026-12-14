@@ -112,6 +112,79 @@ fn invalid(msg: impl Into<String>) -> ClientError {
     ClientError::new("VALIDATION_ERROR", msg)
 }
 
+/// Remove `operation.id` from a params object (and the whole `operation` object when
+/// it empties): the id already rode the creator receipt / journal key by then.
+fn strip_operation_id(params: &mut Value) {
+    let Some(object) = params.as_object_mut() else {
+        return;
+    };
+    let empty = match object.get_mut("operation").and_then(Value::as_object_mut) {
+        Some(operation) => {
+            operation.remove("id");
+            operation.is_empty()
+        }
+        None => false,
+    };
+    if empty {
+        object.remove("operation");
+    }
+}
+
+/// Offline `session.operation`: resolves a mutation journal record or a creator
+/// receipt from the supervisor store by session id, without taking locks, creating
+/// directories or touching a daemon. Shared shape with the daemon's live control
+/// plane (same supervisor lookup functions).
+pub(crate) fn operation_call(
+    base: &SessionClientOptions,
+    spec: &CommandSpec,
+    object: &mut serde_json::Map<String, Value>,
+) -> Result<Reply, ClientError> {
+    let supplied = object.remove("session");
+    // A fixed socket names its session by identity, whatever placeholder a
+    // bridge (the CLI's logical_call) put in the param.
+    let session = if is_fixed_socket(base) {
+        fixed_identity(base)?
+    } else {
+        match supplied {
+            Some(Value::String(name)) => {
+                check_session_name(&name)?;
+                name
+            }
+            Some(_) => {
+                return Err(invalid(
+                    "session must be a string matching [A-Za-z0-9][A-Za-z0-9._-]{0,63}",
+                ));
+            }
+            None => {
+                return Err(invalid(
+                    "session_operation needs session. Pass the id from session_list.",
+                )
+                .with_hint(
+                    "Lookups are offline and never start a session; call session_list for ids.",
+                ));
+            }
+        }
+    };
+    let params = Value::Object(object.clone());
+    ba_spec::check(spec.name.as_str(), &params, &spec.params_schema)
+        .map_err(|e| invalid(e.message).with_hint(e.hint).with_details(e.details))?;
+    let id = params["id"].as_str().unwrap_or_default();
+    let scope = params
+        .get("scope")
+        .and_then(Value::as_str)
+        .unwrap_or("mutation");
+    let root = resolve_runtime_root(base.runtime_dir.as_deref());
+    let value = if scope == "creation" {
+        receipt::lookup(&root, id).map_err(state)?
+    } else {
+        let incarnation =
+            ba_supervisor::operations::incarnation_of(&root, &session).map_err(state)?;
+        ba_supervisor::operations::lookup(&root, &session, &incarnation, id)
+            .map_err(|e| state(e.to_string()))?
+    };
+    Ok(Reply::local(session, value))
+}
+
 pub(crate) fn call(
     base: &SessionClientOptions,
     spec: &CommandSpec,
@@ -127,6 +200,11 @@ pub(crate) fn call(
     let object = args
         .as_object_mut()
         .ok_or_else(|| invalid("Expected arguments object"))?;
+    // session.operation is answered from the durable stores before any lifecycle
+    // routing: querying a dead or parked session must not start, wake or reset it.
+    if command == "session.operation" {
+        return operation_call(base, spec, object);
+    }
     let name = match object.remove("session") {
         Some(Value::String(name)) => {
             check_session_name(&name)?;
@@ -170,14 +248,39 @@ pub(crate) fn call(
         {
             return Err(invalid("request_key must match baku.dev/operationId"));
         }
-        key.as_ref()
+        // operation.id is the same creator key under its nested spelling: every
+        // supplied alias must agree, and the agreed value rides the receipt.
+        let operation_id = match object.get("operation").and_then(|o| o.get("id")) {
+            None => None,
+            Some(Value::String(id)) => Some(id.clone()),
+            Some(_) => return Err(invalid("operation.id must be a string")),
+        };
+        let mut key_string: Option<String> = key
+            .as_ref()
             .or(op)
             .map(|v| {
                 v.as_str()
                     .map(str::to_owned)
                     .ok_or_else(|| invalid("request_key must be a string"))
             })
-            .transpose()?
+            .transpose()?;
+        if let Some(operation_id) = operation_id {
+            match &key_string {
+                Some(existing) if *existing != operation_id => {
+                    return Err(ClientError::new(
+                        "INVALID_STATE",
+                        "operation.id must agree with request_key/baku.dev/operationId",
+                    )
+                    .with_details(json!({
+                        "reason": "operation_key_mismatch",
+                        "operation_id": operation_id,
+                    })));
+                }
+                Some(_) => {}
+                None => key_string = Some(operation_id),
+            }
+        }
+        key_string
     } else {
         None
     };
@@ -188,6 +291,31 @@ pub(crate) fn call(
     ba_spec::coerce_params(&mut canonical, &spec.params_schema);
     ba_spec::check(command, &canonical, &spec.params_schema)
         .map_err(|e| invalid(e.message).with_hint(e.hint).with_details(e.details))?;
+    if creator {
+        // A revision guard needs an existing scene to guard on: refuse before any
+        // allocation (and never hand back the anonymous lazy-reset pending
+        // descriptor for a guard nobody enforced).
+        if name.is_none()
+            && let Some(expected) = canonical
+                .get("operation")
+                .and_then(|o| o.get("expected_revision"))
+                .cloned()
+        {
+            return Err(ClientError::new(
+                "INVALID_STATE",
+                "expected_revision cannot be enforced without an existing scene; nothing was allocated",
+            )
+            .with_details(json!({
+                "reason": "revision_conflict",
+                "expected_revision": expected,
+            })));
+        }
+        // operation.id became the receipt key above: it leaves both the canonical
+        // receipt input and the forwarded params (the daemon must not journal a
+        // creator operation a second time). expected_revision stays for the actor.
+        strip_operation_id(&mut canonical);
+        strip_operation_id(&mut args);
+    }
     let root = resolve_runtime_root(base.runtime_dir.as_deref());
     let mut pending = if let Some(key) = key {
         match receipt::begin(&root, &key, command, name.as_deref(), &canonical).map_err(state)? {

@@ -47,7 +47,7 @@ pub(crate) enum ActorMsg {
     /// Run an admitted command on the actor thread and answer on `reply`.
     Dispatch {
         req: Box<Request>,
-        admitted: Admitted,
+        admitted: Box<Admitted>,
         reply: Sender<Response>,
         /// Set when the request's client disconnects before the reply.
         gone: Arc<AtomicBool>,
@@ -78,6 +78,11 @@ pub(crate) struct Shared {
     pub streams: Mutex<BTreeMap<u64, Arc<Stream>>>,
     pub next_conn: AtomicU64,
     pub session_id: String,
+    /// Supervisor runtime root: the operation journal and creator receipts live under it.
+    pub runtime_root: std::path::PathBuf,
+    /// The actor's current public scene generation, published after every dispatch so
+    /// control-plane `session.operation` lookups can report it without touching Blender.
+    scene_generation: Mutex<Option<String>>,
     /// The daemon is stopping (session.shutdown was answered on the control plane, or the
     /// actor left its loop): new work is refused with SESSION_STOPPING and never run.
     pub stop_requested: AtomicBool,
@@ -115,6 +120,7 @@ impl Shared {
         gpu: bool,
         parked_gpu: Option<bool>,
         unclaimed_lease: Option<Duration>,
+        runtime_root: std::path::PathBuf,
     ) -> Self {
         // The idle window of a daemon that is never used starts at its start.
         handlers::session::mark_work();
@@ -129,6 +135,8 @@ impl Shared {
             streams: Mutex::new(BTreeMap::new()),
             next_conn: AtomicU64::new(0),
             session_id,
+            runtime_root,
+            scene_generation: Mutex::new(None),
             stop_requested: AtomicBool::new(false),
             running: Mutex::new(None),
             started: Instant::now(),
@@ -167,6 +175,20 @@ impl Shared {
 
     pub fn publish_config(&self, config: &BaConfig) {
         *self.config.lock().unwrap_or_else(|e| e.into_inner()) = Some(config.clone());
+    }
+
+    pub fn publish_scene_generation(&self, generation: &str) {
+        *self
+            .scene_generation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(generation.to_string());
+    }
+
+    pub fn scene_generation(&self) -> Option<String> {
+        self.scene_generation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn config_snapshot(&self) -> Option<BaConfig> {
@@ -770,7 +792,7 @@ fn connection_loop(
                 let actor_gone = tx
                     .send(ActorMsg::Dispatch {
                         req: Box::new(req),
-                        admitted,
+                        admitted: Box::new(admitted),
                         reply: reply_tx,
                         gone: Arc::clone(&gone),
                         scene_replace,
@@ -930,6 +952,8 @@ fn is_probe(shared: &Shared, req: &Request, options: &cmd_jobs::JobOptions) -> b
         }
         // Answering this must never wait for a checkpoint: the actor exits either way.
         "session.shutdown" => true,
+        // Read-only journal lookup from durable records; never wakes the actor.
+        "session.operation" => true,
         "config.get" => shared.config_snapshot().is_some(),
         _ => false,
     }
@@ -992,6 +1016,107 @@ fn job_control(req: &Request, started: Instant) -> Response {
         .with_hint("Available job commands: job.list, job.status, job.wait, job.cancel.")),
     };
     respond(req.id.clone(), result, started)
+}
+
+/// `session.operation`: read-only outcome lookup from the durable stores. Shared by
+/// the live control plane here and (in shape) by the offline CLI/MCP adapters, which
+/// call the same supervisor functions without a daemon at all. Nothing here starts,
+/// wakes or resets Blender.
+fn operation_lookup(shared: &Shared, params: &Value) -> Result<Value, CommandError> {
+    let id = params
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let scope = params
+        .get("scope")
+        .and_then(Value::as_str)
+        .unwrap_or("mutation");
+    let invalid = |message: String| CommandError::new(ErrorCode::InvalidState, message);
+    if scope == "creation" {
+        return ba_supervisor::receipt::lookup(&shared.runtime_root, &id).map_err(invalid);
+    }
+    let incarnation =
+        ba_supervisor::operations::incarnation_of(&shared.runtime_root, &shared.session_id)
+            .map_err(invalid)?;
+    ba_supervisor::operations::read_record(
+        &shared.runtime_root,
+        &shared.session_id,
+        &incarnation,
+        &id,
+    )
+    .map_err(|e| invalid(e.to_string()))?
+    .map(|record| {
+        ba_supervisor::operations::status_json(&record, shared.scene_generation().as_deref())
+    })
+    .ok_or(())
+    .or_else(|_| {
+        Ok(json!({
+            "id": id,
+            "scope": "mutation",
+            "status": "not_found",
+            "incarnation": incarnation,
+            "current_generation": shared.scene_generation(),
+            "result_state_recovered": false,
+        }))
+    })
+}
+
+/// Reconstruct the handler outcome a terminal journal record preserved.
+pub(crate) fn journal_replay_outcome(
+    record: &ba_supervisor::operations::OperationRecord,
+) -> Result<Value, CommandError> {
+    let stored = record.result.clone().unwrap_or(Value::Null);
+    if stored.get("ok").and_then(Value::as_bool) == Some(true) {
+        Ok(stored.get("result").cloned().unwrap_or(Value::Null))
+    } else {
+        let body: ba_protocol::ErrorBody = stored
+            .get("error")
+            .cloned()
+            .and_then(|error| serde_json::from_value(error).ok())
+            .unwrap_or_else(|| {
+                CommandError::new(
+                    ErrorCode::InternalError,
+                    "recorded operation failed without an error body",
+                )
+                .to_body()
+            });
+        Err(CommandError {
+            code: body.code,
+            message: body.message,
+            fix_hint: body.fix_hint,
+            details: body.details,
+        })
+    }
+}
+
+/// The `INVALID_STATE` refusal for a journal boundary, with the contract's
+/// `details.reason` and the recorded operation's identifiers.
+pub(crate) fn journal_refusal(
+    reason: &str,
+    id: &str,
+    record: Option<&ba_supervisor::operations::OperationRecord>,
+) -> CommandError {
+    let mut details = json!({"reason": reason, "operation_id": id});
+    if let Some(record) = record {
+        details["recorded_command"] = json!(record.command);
+        details["job_id"] = json!(record.job_id);
+        details["generation_before"] = json!(record.generation_before);
+        details["generation_after"] = json!(record.generation_after);
+    }
+    let message = match reason {
+        "operation_key_mismatch" => {
+            format!("operation '{id}' was already used for different arguments; nothing ran")
+        }
+        "operation_expired" => {
+            format!("operation '{id}' result has expired; the key is not reusable and nothing ran")
+        }
+        "operation_outcome_unknown" => {
+            format!("operation '{id}' may have run; outcome unknown, do not resubmit blindly")
+        }
+        _ => format!("operation '{id}' refused ({reason})"),
+    };
+    CommandError::new(ErrorCode::InvalidState, message).with_details(details)
 }
 
 /// Answer a control-plane command without the actor, or `None` when it has to run
@@ -1062,6 +1187,7 @@ fn control_plane(
             Ok(json!({"bye": true, "session_id": shared.session_id, "pid": std::process::id()}))
         }
         ("config.get", Some(config)) => Ok(handlers::config::get_result(&config)),
+        ("session.operation", _) => operation_lookup(shared, &params),
         _ => return None,
     };
     Some(respond(req.id.clone(), result, started))
@@ -1088,6 +1214,65 @@ fn submit_job(
             return Response::err(req.id.clone(), error.to_body(), ms(started)).with_build(build());
         }
     };
+    // Journal pre-check, before anything is queued: a matching terminal record
+    // replays its result instead of running again; a mismatched, expired or
+    // unprovable key is refused here. An accepted/running record falls through to
+    // the queue, where the actor resolves it against the journal at execution.
+    if let Some(admitted_ref) = admitted.as_ref()
+        && let Some(operation) = admitted_ref.operation()
+        && let Some(id) = operation.id.as_deref()
+        && let Ok(incarnation) =
+            ba_supervisor::operations::incarnation_of(&shared.runtime_root, &shared.session_id)
+        && let Ok(Some(record)) = ba_supervisor::operations::read_record(
+            &shared.runtime_root,
+            &shared.session_id,
+            &incarnation,
+            id,
+        )
+    {
+        let identity = ba_supervisor::operations::identity_matches(
+            &record,
+            admitted_ref.cmd(),
+            admitted_ref.params(),
+            operation.expected_revision.as_deref(),
+        );
+        if !identity {
+            return Response::err(
+                req.id.clone(),
+                journal_refusal("operation_key_mismatch", id, Some(&record)).to_body(),
+                ms(started),
+            )
+            .with_build(build());
+        }
+        match ba_supervisor::operations::effective_status(&record) {
+            "complete" => {
+                return match journal_replay_outcome(&record) {
+                    Ok(value) => {
+                        Response::ok(req.id.clone(), value, ms(started)).with_build(build())
+                    }
+                    Err(error) => Response::err(req.id.clone(), error.to_body(), ms(started))
+                        .with_build(build()),
+                };
+            }
+            "expired" => {
+                return Response::err(
+                    req.id.clone(),
+                    journal_refusal("operation_expired", id, Some(&record)).to_body(),
+                    ms(started),
+                )
+                .with_build(build());
+            }
+            "unknown" => {
+                return Response::err(
+                    req.id.clone(),
+                    journal_refusal("operation_outcome_unknown", id, Some(&record)).to_body(),
+                    ms(started),
+                )
+                .with_build(build());
+            }
+            _ => {}
+        }
+    }
     let kind = match admitted {
         Some(admitted) => JobKind::Command(admitted),
         None => {
@@ -1352,6 +1537,7 @@ mod tests {
             false,
             None,
             None,
+            PathBuf::from("/nonexistent/baku-parking-test"),
         ))
     }
 
@@ -1394,6 +1580,7 @@ mod tests {
             false,
             Some(true),
             None,
+            PathBuf::from("/nonexistent/baku-parking-test"),
         );
         let response = || Response::ok(None, json!({}), 0.0);
         for probe in [true, true, false] {

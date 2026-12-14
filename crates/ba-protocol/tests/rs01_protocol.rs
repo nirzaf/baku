@@ -355,7 +355,7 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
         .unwrap();
     assert_eq!(config.render_stall_secs, 0);
 
-    assert_eq!(ENV_OVERRIDES.len(), 16);
+    assert_eq!(ENV_OVERRIDES.len(), 21);
     assert!(BaConfig::config_path().ends_with("config.json"));
 
     let _ = fs::remove_dir_all(&dir);

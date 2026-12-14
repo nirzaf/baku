@@ -115,6 +115,16 @@ pub struct SlotRequest {
     /// VRAM (MiB) this request still expects to allocate once admitted: reserved while it holds
     /// its slot (with `min_free_mib > 0` and a known probe; 0 = reserve nothing).
     pub expected_mib: u64,
+    /// Host RAM (MiB) render admission keeps free (config `host_min_available_mib`):
+    /// a fresh known reading below this waits in the same fair queue. 0 disables the
+    /// gate. Unknown/failed/stale readings skip only this gate.
+    pub host_min_available_mib: u64,
+    /// The poll-cached host-memory gate for this request (None = the native probe
+    /// when `host_min_available_mib > 0` is refreshed in; tests inject their own).
+    pub host_gate: Option<std::sync::Arc<crate::resources::HostGate>>,
+    /// Read again while waiting: the current host reserve, so a changed setting
+    /// applies to requests already queued (None from the fn = keep the request's).
+    pub host_refresh: Option<fn() -> Option<u64>>,
 }
 
 impl SlotRequest {
@@ -130,6 +140,9 @@ impl SlotRequest {
             holder: None,
             holder_lock: None,
             expected_mib: 0,
+            host_min_available_mib: 0,
+            host_gate: None,
+            host_refresh: None,
         }
     }
 }
@@ -217,6 +230,28 @@ impl VramCheck {
     }
 }
 
+/// Outcome of the host-memory check, reported separately from [`VramCheck`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostCheck {
+    /// host_min_available_mib is 0.
+    Off,
+    /// A fresh known reading reached the reserve.
+    Ok,
+    /// The host probe was unavailable, unsupported, failed or stale; only the
+    /// host gate was skipped (slot limits and the VRAM check stay active).
+    Skipped,
+}
+
+impl HostCheck {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Ok => "ok",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
 /// What a request waited for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitReason {
@@ -224,6 +259,8 @@ pub enum WaitReason {
     Slot,
     /// A slot was free but free VRAM was below min_free_mib.
     Vram,
+    /// A slot was free but host available memory was below host_min_available_mib.
+    HostMem,
 }
 
 impl WaitReason {
@@ -231,6 +268,7 @@ impl WaitReason {
         match self {
             Self::Slot => "slot",
             Self::Vram => "vram",
+            Self::HostMem => "host_mem",
         }
     }
 }
@@ -248,6 +286,13 @@ pub struct Admission {
     /// What the other admitted requests had reserved when this one was admitted (MiB).
     pub others_reserved_mib: Option<u64>,
     pub vram_check: VramCheck,
+    /// Outcome of the separate host-memory gate.
+    pub host_check: HostCheck,
+    /// Last host available-memory reading (MiB) when the gate judged or skipped with
+    /// a reading (None when off or no reading existed).
+    pub host_available_mib: Option<u64>,
+    /// Why the host gate was skipped (`unavailable`, `stale`); None unless skipped.
+    pub host_reason: Option<&'static str>,
     /// This request's reservation, held with the slot (None when nothing was checked).
     pub reservation: Option<std::sync::Arc<Reservation>>,
 }
@@ -603,6 +648,8 @@ struct Ticket {
 
 /// Suffix of a waiting request's VRAM need next to its ticket: `<need MiB> <min_free MiB>`.
 const NEED_SUFFIX: &str = ".vram";
+/// Suffix of a waiting request's host-memory reserve next to its ticket: `<min_available MiB>`.
+const HOST_NEED_SUFFIX: &str = ".hostmem";
 
 impl Ticket {
     fn need_path(&self) -> PathBuf {
@@ -628,11 +675,34 @@ impl Ticket {
     fn withdraw_need(&self) {
         let _ = std::fs::remove_file(self.need_path());
     }
+
+    fn host_need_path(&self) -> PathBuf {
+        let mut name = self.path.as_os_str().to_owned();
+        name.push(HOST_NEED_SUFFIX);
+        PathBuf::from(name)
+    }
+
+    /// Publish the host reserve this request waits for, so idle-release pressure
+    /// readers see it like a VRAM need.
+    fn publish_host_need(&self, min_available_mib: u64) {
+        let path = self.host_need_path();
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        if std::fs::write(&tmp, format!("{min_available_mib}")).is_ok() {
+            let _ = ba_protocol::platform::replace_file(&tmp, &path);
+        }
+    }
+
+    fn withdraw_host_need(&self) {
+        let _ = std::fs::remove_file(self.host_need_path());
+    }
 }
 
 impl Drop for Ticket {
     fn drop(&mut self) {
         self.withdraw_need();
+        self.withdraw_host_need();
         let _ = std::fs::remove_file(&self.path);
         forget_in_forked_children(&self.file);
         unlock(&self.file);
@@ -804,6 +874,16 @@ pub fn acquire(
     }
     let ticket = enqueue(request).map_err(AcquireError::Io)?;
     let dir = queue_dir(&request.prefix);
+    // A request that enabled the host gate without supplying one gets the native
+    // probe; injected gates (tests, farm) keep their own probe.
+    let native_gate = if request.host_gate.is_none() && request.host_min_available_mib > 0 {
+        Some(std::sync::Arc::new(crate::resources::HostGate::native(
+            request.host_min_available_mib,
+        )))
+    } else {
+        None
+    };
+    let host_gate = request.host_gate.as_ref().or(native_gate.as_ref());
     let (mut slots, mut min_free_mib) = (request.slots, request.min_free_mib);
     let refresh = |slots: &mut usize, min_free_mib: &mut u64| {
         if let Some((s, m)) = request.refresh.and_then(|f| f()) {
@@ -820,62 +900,107 @@ pub fn acquire(
         let free_slots = free_slots(&request.prefix, slots);
         // Every request ahead gets a free slot first: with `ahead` of them waiting, this one may
         // take one only while more than `ahead` are free.
-        let reason = if ahead == 0 || ahead < free_slots {
-            let vram = if min_free_mib == 0 {
-                Ok((VramCheck::Off, None, None))
-            } else if let Some(free) = probe.free_mib() {
-                let (others, holders) = reserved(&dir).map_err(AcquireError::Io)?;
-                let alone = holders == 0 && free_slots == slots;
-                let need = if alone { 0 } else { request.expected_mib };
-                if vram_shortfall(free, others, need, min_free_mib) == 0 {
-                    Ok((VramCheck::Ok, Some(free), Some(others)))
-                } else {
-                    ticket.publish_need(need, min_free_mib);
-                    Err(WaitReason::Vram)
-                }
+        // The host-memory gate, judged separately from VRAM: a fresh known reading
+        // below the reserve defers admission; unknown/unsupported/failed/stale
+        // readings skip only this gate. No "alone" shortcut: the reserve is
+        // host-wide, it applies even with the whole card to oneself.
+        let host_min = request
+            .host_refresh
+            .and_then(|f| f())
+            .unwrap_or(request.host_min_available_mib);
+        let host_outcome: Result<(HostCheck, Option<u64>, Option<&'static str>), WaitReason> =
+            if host_min == 0 {
+                Ok((HostCheck::Off, None, None))
             } else {
-                Ok((VramCheck::Unknown, None, None))
-            };
-            match vram {
-                Ok((vram_check, free_mib, others_reserved_mib)) => {
-                    if let Some(slot) = try_acquire_as(
-                        &request.prefix,
-                        slots,
-                        request.holder.as_deref(),
-                        request.holder_lock.as_deref(),
-                    )
-                    .map_err(AcquireError::Io)?
-                    {
-                        let reservation = match vram_check {
-                            VramCheck::Ok => Some(std::sync::Arc::new(
-                                reserve(&dir, &ticket, request.expected_mib)
-                                    .map_err(AcquireError::Io)?,
-                            )),
-                            _ => None,
-                        };
-                        // Leave the queue before the next decision is made.
-                        drop(ticket);
-                        drop(admit);
-                        return Ok(Admission {
-                            slot,
-                            slots,
-                            waited: started.elapsed(),
-                            waited_for: waiting_for,
-                            free_mib,
-                            others_reserved_mib,
-                            vram_check,
-                            reservation,
-                        });
+                match host_gate {
+                    Some(gate) => {
+                        gate.set_min(host_min);
+                        match gate.verdict() {
+                            crate::resources::HostVerdict::Disabled => {
+                                Ok((HostCheck::Off, None, None))
+                            }
+                            crate::resources::HostVerdict::Ok { available_mib } => {
+                                Ok((HostCheck::Ok, Some(available_mib), None))
+                            }
+                            crate::resources::HostVerdict::BelowReserve { .. } => {
+                                ticket.publish_host_need(host_min);
+                                Err(WaitReason::HostMem)
+                            }
+                            crate::resources::HostVerdict::Skipped { reason } => {
+                                Ok((HostCheck::Skipped, None, Some(reason)))
+                            }
+                        }
                     }
-                    WaitReason::Slot
+                    None => Ok((HostCheck::Skipped, None, Some("unavailable"))),
                 }
+            };
+        let reason = if ahead == 0 || ahead < free_slots {
+            match host_outcome {
                 Err(reason) => reason,
+                Ok((host_check, host_available_mib, host_reason)) => {
+                    let vram = if min_free_mib == 0 {
+                        Ok((VramCheck::Off, None, None))
+                    } else if let Some(free) = probe.free_mib() {
+                        let (others, holders) = reserved(&dir).map_err(AcquireError::Io)?;
+                        let alone = holders == 0 && free_slots == slots;
+                        let need = if alone { 0 } else { request.expected_mib };
+                        if vram_shortfall(free, others, need, min_free_mib) == 0 {
+                            Ok((VramCheck::Ok, Some(free), Some(others)))
+                        } else {
+                            ticket.publish_need(need, min_free_mib);
+                            Err(WaitReason::Vram)
+                        }
+                    } else {
+                        Ok((VramCheck::Unknown, None, None))
+                    };
+                    match vram {
+                        Ok((vram_check, free_mib, others_reserved_mib)) => {
+                            if let Some(slot) = try_acquire_as(
+                                &request.prefix,
+                                slots,
+                                request.holder.as_deref(),
+                                request.holder_lock.as_deref(),
+                            )
+                            .map_err(AcquireError::Io)?
+                            {
+                                let reservation = match vram_check {
+                                    VramCheck::Ok => Some(std::sync::Arc::new(
+                                        reserve(&dir, &ticket, request.expected_mib)
+                                            .map_err(AcquireError::Io)?,
+                                    )),
+                                    _ => None,
+                                };
+                                // Leave the queue before the next decision is made.
+                                drop(ticket);
+                                drop(admit);
+                                return Ok(Admission {
+                                    slot,
+                                    slots,
+                                    waited: started.elapsed(),
+                                    waited_for: waiting_for,
+                                    free_mib,
+                                    others_reserved_mib,
+                                    vram_check,
+                                    host_check,
+                                    host_available_mib,
+                                    host_reason,
+                                    reservation,
+                                });
+                            }
+                            WaitReason::Slot
+                        }
+                        Err(reason) => reason,
+                    }
+                }
             }
         } else {
             WaitReason::Slot
         };
         if reason != WaitReason::Vram {
             ticket.withdraw_need();
+        }
+        if reason != WaitReason::HostMem {
+            ticket.withdraw_host_need();
         }
         drop(admit);
         note(
@@ -889,7 +1014,7 @@ pub fn acquire(
         // VRAM is read at most every vram_poll (each reading is an NVML call).
         let limit = match reason {
             WaitReason::Slot => request.slot_poll,
-            WaitReason::Vram => request.vram_poll,
+            WaitReason::Vram | WaitReason::HostMem => request.vram_poll,
         };
         if cancelled() || nap(limit, request.slot_poll, &mut cancelled) {
             return Err(cancel(waiting_for));
@@ -941,6 +1066,50 @@ pub fn vram_pressure(prefix: &Path, probe: &mut dyn FreeVram) -> io::Result<Opti
         .max()
         .unwrap_or(0);
     Ok((missing > 0).then_some(missing))
+}
+
+/// Host-memory pressure in `prefix`'s queue: the most a request waiting there for the
+/// host reserve still misses (MiB), against the gate's current reading, the same test
+/// that keeps it waiting. None when no request waits on host memory, the gate is off,
+/// or its reading does not judge (unknown/stale skips are not pressure).
+pub fn host_pressure(prefix: &Path, gate: &crate::resources::HostGate) -> io::Result<Option<u64>> {
+    let dir = queue_dir(prefix);
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let _admit = lock_blocking(&dir.join(ADMIT_LOCK))?;
+    let mut mins = Vec::new();
+    for entry in std::fs::read_dir(&dir)?.filter_map(Result::ok) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(ticket) = name.strip_suffix(HOST_NEED_SUFFIX) else {
+            continue;
+        };
+        // A waiter that died left its reserve behind: not pressure, and removed.
+        let Some(file) = open_existing(&dir.join(ticket)) else {
+            let _ = std::fs::remove_file(entry.path());
+            continue;
+        };
+        if try_lock(&file)? {
+            unlock(&file);
+            let _ = std::fs::remove_file(entry.path());
+            continue;
+        }
+        let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+        if let Ok(min) = text.trim().parse::<u64>() {
+            mins.push(min);
+        }
+    }
+    if mins.is_empty() {
+        return Ok(None);
+    }
+    match gate.verdict() {
+        crate::resources::HostVerdict::BelowReserve { available_mib } => Ok(mins
+            .into_iter()
+            .map(|min| min.saturating_sub(available_mib))
+            .max()
+            .filter(|missing| *missing > 0)),
+        _ => Ok(None),
+    }
 }
 
 /// The directory where daemons keeping GPU render data register: `<prefix>-idle`.
@@ -1236,6 +1405,102 @@ mod tests {
         let admission = acquire(&fast(1, 4000, &prefix), &mut no_vram(), || false, |_| {}).unwrap();
         assert_eq!(admission.vram_check, VramCheck::Unknown);
         assert_eq!(admission.free_mib, None);
+    }
+
+    /// A gated request over a shared, mutable host reading.
+    fn host_request(
+        prefix: &Path,
+        available: std::sync::Arc<std::sync::Mutex<Option<u64>>>,
+        min_available_mib: u64,
+    ) -> SlotRequest {
+        let probe = available.clone();
+        SlotRequest {
+            host_min_available_mib: min_available_mib,
+            host_gate: Some(std::sync::Arc::new(crate::resources::HostGate::new(
+                min_available_mib,
+                move || *probe.lock().unwrap(),
+            ))),
+            ..fast(1, 0, prefix)
+        }
+    }
+
+    #[test]
+    fn host_gate_off_skips_probe_and_check() {
+        let prefix = prefix("host-off");
+        let admission = acquire(&fast(1, 0, &prefix), &mut no_vram(), || false, |_| {}).unwrap();
+        assert_eq!(admission.host_check, HostCheck::Off);
+        assert_eq!(admission.host_available_mib, None);
+        assert_eq!(admission.host_reason, None);
+        assert_eq!(
+            admission.vram_check,
+            VramCheck::Off,
+            "existing VRAM reporting is preserved"
+        );
+    }
+
+    #[test]
+    fn host_unknown_skips_only_the_host_gate() {
+        let prefix = prefix("host-unknown");
+        let request = host_request(
+            &prefix,
+            std::sync::Arc::new(std::sync::Mutex::new(None)),
+            2048,
+        );
+        let admission = acquire(&request, &mut no_vram(), || false, |_| {}).unwrap();
+        assert_eq!(admission.host_check, HostCheck::Skipped);
+        assert_eq!(admission.host_reason, Some("unavailable"));
+        assert_eq!(admission.host_available_mib, None);
+        assert_eq!(admission.slot.index, 1, "slot limits still admit");
+    }
+
+    #[test]
+    fn host_below_reserve_waits_in_the_fair_queue_then_admits() {
+        let prefix = prefix("host-wait");
+        let available = std::sync::Arc::new(std::sync::Mutex::new(Some(1024)));
+        let request = host_request(&prefix, available.clone(), 2048);
+        let flip = available.clone();
+        let mut flipped = false;
+        let mut reasons = Vec::new();
+        let admission = acquire(
+            &request,
+            &mut no_vram(),
+            || false,
+            |w| {
+                reasons.push(w.reason);
+                if !flipped {
+                    flipped = true;
+                    *flip.lock().unwrap() = Some(4096);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(admission.host_check, HostCheck::Ok);
+        assert_eq!(admission.host_available_mib, Some(4096));
+        assert_eq!(admission.waited_for, Some(WaitReason::HostMem));
+        assert_eq!(reasons, vec![WaitReason::HostMem]);
+    }
+
+    #[test]
+    fn host_wait_stays_cancellable() {
+        let prefix = prefix("host-cancel");
+        let available = std::sync::Arc::new(std::sync::Mutex::new(Some(0)));
+        let request = host_request(&prefix, available, 2048);
+        let checks = std::cell::Cell::new(0u32);
+        let result = acquire(
+            &request,
+            &mut no_vram(),
+            || {
+                checks.set(checks.get() + 1);
+                checks.get() > 3
+            },
+            |_| {},
+        );
+        match result {
+            Err(AcquireError::Cancelled { waiting_for, .. }) => {
+                assert_eq!(waiting_for, WaitReason::HostMem);
+            }
+            other => panic!("expected cancellation while host-waiting, got {other:?}"),
+        }
     }
 
     /// Waiting for VRAM holds the request's ticket, not a slot: the slot stays free meanwhile.

@@ -572,6 +572,75 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  # ---- Package smoke: secretless runtime verification of the final extracted
+  # artifacts. These jobs hold no secrets, no OIDC token and no signing
+  # environment: repository-controlled smoke scripts run here against the
+  # assembled (signed where signing applies) archives as data extracted to a
+  # prefix, never in a sign/publish job. A promised codec bundle missing or
+  # invalid fails the doctor step's platform expectations in the smoke run
+  # (the Linux/macOS bundles are verified by the codec suites at build time
+  # and by the shipped-binary session/render/MCP sequence here).
+
+  package-smoke-linux:
+    name: Package smoke (Linux)
+    needs: [plan, assemble]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RELEASE_VERSION: ${{ needs.plan.outputs.release-version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-files-unsigned
+          path: ${{ runner.temp }}/dist
+      - name: Extract the final Linux archive and smoke it
+        run: |
+          mkdir -p "$RUNNER_TEMP/extracted"
+          tar --zstd -xf "$RUNNER_TEMP/dist/baku-$RELEASE_VERSION-linux-x64.tar.zst" -C "$RUNNER_TEMP/extracted"
+          bash tools/package-smoke.sh "$RUNNER_TEMP/extracted/baku-$RELEASE_VERSION-linux-x64"
+
+  package-smoke-darwin:
+    name: Package smoke (macOS)
+    needs: [plan, assemble, sign-macos]
+    if: ${{ needs.sign-macos.outputs.signed == 'true' }}
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      RELEASE_VERSION: ${{ needs.plan.outputs.release-version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-files-unsigned
+          path: ${{ runner.temp }}/dist
+      - name: Extract the final macOS archive and smoke it
+        run: |
+          mkdir -p "$RUNNER_TEMP/extracted"
+          tar -xf "$RUNNER_TEMP/dist/baku-$RELEASE_VERSION-darwin-arm64.tar.xz" -C "$RUNNER_TEMP/extracted"
+          bash tools/package-smoke.sh "$RUNNER_TEMP/extracted/baku-$RELEASE_VERSION-darwin-arm64"
+
+  package-smoke-windows:
+    name: Package smoke (Windows)
+    needs: [plan, assemble, sign-windows]
+    if: ${{ needs.sign-windows.outputs.signed == 'true' }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      RELEASE_VERSION: ${{ needs.plan.outputs.release-version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-files-unsigned
+          path: ${{ runner.temp }}/dist
+      - name: Extract the final Windows archive and smoke it
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/extracted" | Out-Null
+          Expand-Archive "$env:RUNNER_TEMP/dist/baku-$env:RELEASE_VERSION-windows-x64.zip" -DestinationPath "$env:RUNNER_TEMP/extracted"
+          & ./tools/package-smoke.ps1 -Prefix "$env:RUNNER_TEMP/extracted/baku-$env:RELEASE_VERSION-windows-x64"
+
   # ---- Publish: release environment; only .github/release/ and changelog/ are checked out
 
   # The only job that publishes: to the release service (its OIDC token is the credential) and,

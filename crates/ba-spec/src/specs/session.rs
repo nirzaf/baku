@@ -111,6 +111,11 @@ pub fn specs() -> Vec<CommandSpec> {
                         "required": ["size", "mtime"]
                     },
                     "current_snapshot": {"type": ["string", "null"]},
+                    "retention_mode": {"type": "string", "enum": ["project", "scratch"], "description": "Retention mode captured for this logical session at creation (host config retention_mode). project protects dirty/unsaved checkpoints from TTL expiry and quota eviction; scratch keeps the previous all-eligible TTL behaviour."},
+                    "scene_generation": {"type": "string", "description": "Public scene generation for operation.expected_revision guards; survives a verified exact park/wake, minted fresh on document replacement."},
+                    "scene_revision": {"type": "string", "description": "Current public revision token (<generation>:<counter>) to pass as operation.expected_revision on the next guarded mutation."},
+                    "recovery_state": {"type": "string", "enum": ["normal", "required"], "description": "normal, or required when a project-mode idle checkpoint was refused and the live author is the only copy of the work (see recovery_reason)."},
+                    "recovery_reason": {"type": ["string", "null"], "description": "The concrete checkpoint refusal behind recovery_state=required; null when normal. No exact recovery copy is claimed while required."},
                     "snapshots_count": {"type": "integer"},
                     "snapshots": {
                         "type": "array",
@@ -155,7 +160,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 "required": [
                     "session_id", "pid", "blender_version", "uptime_s", "idle_seconds", "command_count",
                     "registered_commands", "commands", "dirty", "filepath",
-                    "current_snapshot", "snapshots_count", "snapshots", "build", "gpu"
+                    "current_snapshot", "snapshots_count", "snapshots", "build", "gpu",
+                    "retention_mode", "scene_generation", "scene_revision", "recovery_state", "recovery_reason"
                 ]
             }),
             examples: vec![
@@ -305,6 +311,54 @@ pub fn specs() -> Vec<CommandSpec> {
             }),
             examples: vec![CommandExample { params: json!({}), note: "Stop the daemon after saving work.".into() }],
             mutating: true,
+            scene_write: crate::schema::SceneWrite::Never,
+            returns_image: false,
+            plane: CommandPlane::Control,
+        },
+        CommandSpec {
+            name: "session.operation".into(),
+            category: "session".into(),
+            summary: "Read-only outcome lookup for a keyed mutation or creator receipt. → session.info: live revision.".into(),
+            description: "Answers from durable records only: it never starts, wakes or resets Blender, and works while the session is parked or dead. scope=mutation (default) reads the live-operation journal by operation id; scope=creation reads creator receipts by request key. status is one of accepted, running, complete, unknown, expired or not_found; a complete record carries its preserved terminal response and expiry, and result_state_recovered says whether the recorded resulting scene state is proven recovered (a replay never restored the scene). An unknown outcome means the operation may have run: look, do not resubmit blindly.".into(),
+            side_effects: "None: reads durable records without taking their locks or changing their state.".into(),
+            cost_hint: "Cheap; answered on the control plane or offline from the supervisor store.".into(),
+            params_schema: json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "minLength": 1, "maxLength": 128, "description": "Operation id (scope=mutation) or creator request key (scope=creation) to look up."},
+                    "scope": {"type": "string", "enum": ["mutation", "creation"], "default": "mutation", "description": "mutation: the live-operation journal. creation: creator receipts (session.open/reset request keys)."}
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            }),
+            result_schema: json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "scope": {"type": "string", "enum": ["mutation", "creation"]},
+                    "status": {"type": "string", "enum": ["accepted", "running", "complete", "unknown", "expired", "not_found"]},
+                    "incarnation": {"type": ["string", "null"], "description": "Logical-session incarnation the record belongs to (mutation scope)."},
+                    "command": {"type": ["string", "null"]},
+                    "job_id": {"type": ["string", "null"]},
+                    "expected_revision": {"type": ["string", "null"]},
+                    "generation_before": {"type": ["string", "null"]},
+                    "generation_after": {"type": ["string", "null"]},
+                    "current_generation": {"type": ["string", "null"], "description": "Live scene generation when known (live daemon); null offline."},
+                    "created_at": {"type": ["integer", "null"]},
+                    "updated_at": {"type": ["integer", "null"]},
+                    "expires_at": {"type": ["integer", "null"], "description": "When the retained terminal result stops replaying (24h after completion); null unless complete."},
+                    "result": {"description": "Preserved terminal response when complete (ok/result or the error body); absent otherwise."},
+                    "result_state_recovered": {"type": "boolean", "description": "Whether the recorded resulting scene state is proven recovered; a completion receipt alone never proves unsaved memory survived a crash."},
+                    "reason": {"type": "string", "description": "operation_outcome_unknown for unknown, session_closed for a closed creator receipt."},
+                    "session": {"type": ["string", "null"], "description": "Creator receipt target session (creation scope)."}
+                },
+                "required": ["id", "scope", "status"]
+            }),
+            examples: vec![
+                CommandExample { params: json!({"id": "shot-03-take1"}), note: "Did my keyed script.run finish, and what did it return?".into() },
+                CommandExample { params: json!({"id": "open-2026-001", "scope": "creation"}), note: "Resolve a creator request key without starting anything.".into() },
+            ],
+            mutating: false,
             scene_write: crate::schema::SceneWrite::Never,
             returns_image: false,
             plane: CommandPlane::Control,

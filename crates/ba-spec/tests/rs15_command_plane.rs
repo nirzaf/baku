@@ -16,6 +16,7 @@ const CONTROL: &[&str] = &[
     "job.list",
     "job.status",
     "job.wait",
+    "session.operation",
     "session.ping",
     "session.shutdown",
 ];

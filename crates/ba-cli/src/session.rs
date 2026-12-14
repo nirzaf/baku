@@ -68,6 +68,9 @@ pub enum Start {
 pub enum AttachReason {
     Jobs,
     Shutdown,
+    /// `session.operation` reads durable records only; a missing session is an
+    /// offline `not_found` lookup result, never a reason to start one.
+    Operation,
 }
 
 /// Whether `command` acts on a session's jobs (they never start one).
@@ -81,6 +84,8 @@ impl Start {
     pub fn for_command(command: &str, no_start: bool) -> Self {
         if command == "session.shutdown" {
             Self::AttachOnly(AttachReason::Shutdown)
+        } else if command == "session.operation" {
+            Self::AttachOnly(AttachReason::Operation)
         } else if is_job(command) {
             Self::AttachOnly(AttachReason::Jobs)
         } else if no_start {
@@ -536,8 +541,56 @@ pub fn attach_error(name: &str, reason: AttachReason) -> CliError {
         ))
         .with_hint("Run ba session.list; a job's result lives with the session that ran it.")
         .with_details(json!({"session": name})),
+        AttachReason::Operation => CliError::not_found(format!(
+            "session '{name}' has no operation record; session.operation never starts a session"
+        ))
+        .with_hint("Run ba session.list; lookups resolve dead and parked sessions offline.")
+        .with_details(json!({"session": name, "status": "not_found"})),
     };
     error.with_retryable(false)
+}
+
+/// Map `--request-key` to nested `operation.id` for a non-creator guarded mutation.
+/// When params already carry `operation.id`, the two must agree: a disagreement is an
+/// `operation_key_mismatch` refusal before anything is sent.
+fn inject_operation_id(params: &Value, key: &str) -> Result<Value, CliError> {
+    let mut params = params.clone();
+    let Some(object) = params.as_object_mut() else {
+        return Err(CliError::validation(
+            "command parameters must be a JSON object to carry operation.id",
+        ));
+    };
+    match object.get_mut("operation") {
+        None => {
+            object.insert("operation".into(), json!({"id": key}));
+        }
+        Some(Value::Object(operation)) => match operation.get("id") {
+            None => {
+                operation.insert("id".into(), json!(key));
+            }
+            Some(Value::String(existing)) if existing == key => {}
+            Some(Value::String(existing)) => {
+                return Err(CliError::new(
+                    "INVALID_STATE",
+                    "operation.id must agree with --request-key",
+                )
+                .with_details(json!({
+                    "reason": "operation_key_mismatch",
+                    "operation_id": existing,
+                    "request_key": key,
+                })));
+            }
+            Some(_) => {
+                return Err(CliError::validation("operation.id must be a string"));
+            }
+        },
+        Some(_) => {
+            return Err(CliError::validation(
+                "operation must be an object with id and/or expected_revision",
+            ));
+        }
+    }
+    Ok(params)
 }
 
 /// One keyed creation, or a command on a session that is still a pending reset, goes through
@@ -549,13 +602,30 @@ pub fn logical_dispatch(
     params: &Value,
 ) -> Result<Option<Value>, CliError> {
     let creating = ba_mcp::tools::policy(command) == ba_mcp::tools::ToolPolicy::CreateOrReplace;
-    if globals.request_key.is_some() && !creating {
+    // A non-creator scene mutation may carry the same key as nested
+    // operation.id: it rides the daemon's live-operation journal instead of a
+    // creator receipt. The two spellings must agree when both are supplied.
+    let keyed_mutation = !creating
+        && globals.request_key.is_some()
+        && ba_spec::SpecRegistry::find_command(command)
+            .is_some_and(|spec| ba_spec::accepts_operation(&spec));
+    if globals.request_key.is_some() && !creating && !keyed_mutation {
         return Err(CliError::validation(format!(
-            "--request-key applies to session.open and session.reset, not {command}"
+            "--request-key applies to session.open, session.reset and guarded scene mutations, not {command}"
         ))
         .with_hint(
-            "Pass one stable --request-key per logical attempt; other commands need none.",
+            "Pass one stable --request-key per logical attempt; it maps to operation.id on scene-mutating commands.",
         ));
+    }
+    if keyed_mutation {
+        let key = globals.request_key.as_deref().unwrap_or_default();
+        let params = inject_operation_id(params, key)?;
+        return call_logical(globals, &globals.session_name(), command, &params, None).map(Some);
+    }
+    // session.operation resolves from the durable stores offline (dead and parked
+    // sessions included); it must never start, wake or reset one.
+    if command == "session.operation" {
+        return call_logical(globals, &globals.session_name(), command, params, None).map(Some);
     }
     let key = globals.request_key.as_deref();
     if globals.socket.is_some() {

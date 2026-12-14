@@ -761,3 +761,23 @@ samples the selected path once for both RTT units on each peer.
 | 36 | OPTIX | `4a723c80f0495ac2ab77aa76e0b8f973ea23a111351744a642ae8ea54a74c17b` | METAL | `b001eccb785233ef1c8c9393726a28695cb09e80ed4d07c7ee78b67303a0138b` |
 
 </details>
+
+## Upstream-audit features by platform
+
+The same contracts apply on every supported platform; implementations stay
+behind the platform/resource boundaries:
+
+- Host-memory probe: Linux `/proc/meminfo`, macOS `vm_statistics64` +
+  `hw.memsize`, Windows `GlobalMemoryStatusEx` — all in-process, no helper
+  processes. Elsewhere the reading is `unsupported` and the gate skips.
+- Native edit codec bundle: built and packaged on Linux x86-64
+  (`lib/edit/libba_media.so`) and macOS arm64 (`lib/edit/libba_media.dylib`)
+  by the release pipeline; Windows packages ship none and report the
+  capability unavailable (project/history operations are unaffected).
+  Loader/ABI/override states are tested per-process
+  (`ba-edit --test codec_availability`) on each OS in the CI matrix.
+- Renderer reaping and the cleanup lease use the existing per-OS process
+  identity mechanisms (pdeathsig/job object backstops unchanged); the
+  2-second bound and lease reconciliation are platform-neutral.
+- `ba doctor`, the operation journal, retention modes and render budgets are
+  platform-neutral logic over the same stores on every OS.

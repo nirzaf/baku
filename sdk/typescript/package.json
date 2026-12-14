@@ -1,0 +1,32 @@
+{
+  "name": "baku-typescript-sdk",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Optional generated TypeScript client for Baku over the official MCP TypeScript SDK (initialized stdio transport). Not required by the Rust CLI or renderer.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "generate": "cargo run --locked -q -p ba-mcp --bin ba-sdk-schema > schema.json && node scripts/generate.mjs",
+    "generate:check": "cargo run --locked -q -p ba-mcp --bin ba-sdk-schema > schema.json && node scripts/generate.mjs --check",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.fixtures.json",
+    "test": "npm run build && node --test"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "typescript": "7.0.2"
+  }
+}

@@ -46,7 +46,20 @@ Model
 Sessions
   Names are shared within a runtime root. Use a unique name like film7-shot04.
   Editing needs no GPU slot. Idle scenes park or exit (default 10 minutes).
-  Save first: temporary checkpoints expire. Close only your own sessions.
+  Parked checkpoints follow host retention_mode (default project: unsaved work
+  is protected from expiry; session.info reports retention_mode and, when an
+  idle checkpoint was refused, recovery_state/recovery_reason instead of
+  losing the scene). Close only your own sessions.
+  Guarded mutations: scene-mutating commands take params.operation {id,
+  expected_revision} — id is a durable idempotency key (a retry with the same
+  key and arguments replays the recorded outcome for 24 hours, then a
+  tombstone keeps it spent; changed arguments are INVALID_STATE
+  operation_key_mismatch), expected_revision is session.info's scene_revision
+  token checked before effects (revision_conflict when stale). Resolve any
+  lost reply with session.operation {id[, scope]} — read-only, works for
+  dead/parked sessions, never resubmit blindly on operation_outcome_unknown.
+  `ba doctor --json` reports this machine's capabilities passively (codec
+  bundle, GPU telemetry, host memory) without starting anything.
 
 The loop
   open   session.open {path} | session.reset {width, height, fps}; references from before

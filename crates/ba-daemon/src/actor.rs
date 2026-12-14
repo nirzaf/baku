@@ -45,6 +45,16 @@ struct Actor {
     config_generation: u64,
     queue: Arc<JobQueue>,
     opts: ServerOptions,
+    /// When a refused project-mode idle park may be retried (30 s backoff), and the
+    /// work sequence at the refusal: a meaningful state change retries sooner.
+    park_retry_at: Option<Instant>,
+    park_retry_seq: u64,
+}
+
+enum JournalStart {
+    Plain,
+    Pending(Box<ba_supervisor::operations::PendingOp>),
+    Replay(Result<Value, CommandError>),
 }
 
 static LOG_QUIET: AtomicBool = AtomicBool::new(false);
@@ -135,6 +145,193 @@ impl Actor {
         Some("unclaimed: its start lease ended before its first operation")
     }
 
+    /// Under protected-capacity pressure (a refused project checkpoint left this
+    /// session recovery-required), new resource-consuming work is refused with
+    /// `SESSION_CAPACITY` before any effect; information, save, recovery inspection
+    /// and explicit replacement/shutdown stay callable.
+    fn recovery_gate(&self, cmd: &str) -> Result<(), CommandError> {
+        if !self.state.recovery_required {
+            return Ok(());
+        }
+        let allowed = matches!(
+            cmd,
+            "session.info"
+                | "session.save"
+                | "session.open"
+                | "session.reset"
+                | "session.operation"
+                | "config.get"
+                | "config.set"
+        );
+        if allowed {
+            return Ok(());
+        }
+        Err(CommandError::new(
+            ErrorCode::SessionCapacity,
+            format!(
+                "session '{}' is recovery-required ({}); '{cmd}' refused before effects",
+                self.state.session_id,
+                self.state.recovery_reason.as_deref().unwrap_or("checkpoint refused")
+            ),
+        )
+        .with_hint(
+            "Inspect with session.info, save with session.save, or discard/shut down explicitly; new resource-consuming work waits for recovery.",
+        )
+        .with_details(json!({
+            "reason": "recovery_required",
+            "recovery_reason": self.state.recovery_reason,
+        })))
+    }
+
+    fn check_revision_guard(&self, expected: &str) -> Result<(), CommandError> {
+        self.state.check_expected_revision(expected).map_err(|why| {
+            if why.starts_with("VALIDATION_ERROR") {
+                CommandError::new(ErrorCode::ValidationError, why)
+            } else {
+                CommandError::new(
+                    ErrorCode::InvalidState,
+                    format!("Guarded mutation refused before effects: {why}"),
+                )
+                .with_details(json!({
+                    "reason": "revision_conflict",
+                    "expected_revision": expected,
+                    "actual_revision": self.state.public_revision(),
+                }))
+            }
+        })
+    }
+
+    /// Resolve the operation journal for one top-level execution, on the actor thread
+    /// immediately before effects: a matching retained terminal record replays, a
+    /// fresh key persists its intent, an expected-revision guard is checked against
+    /// the live revision (admission-time checks alone are not enough for queued work).
+    fn journal_start(
+        &mut self,
+        admitted: &Admitted,
+        job_id: Option<&str>,
+    ) -> Result<JournalStart, CommandError> {
+        let Some(operation) = admitted.operation() else {
+            return Ok(JournalStart::Plain);
+        };
+        let expected = operation.expected_revision.as_deref();
+        let Some(id) = operation.id.clone() else {
+            if let Some(expected) = expected {
+                self.check_revision_guard(expected)?;
+            }
+            return Ok(JournalStart::Plain);
+        };
+        let incarnation = ba_supervisor::operations::incarnation_of(
+            &self.opts.runtime_root,
+            &self.opts.session_id,
+        )
+        .map_err(|e| CommandError::new(ErrorCode::InvalidState, e))?;
+        let limits = ba_supervisor::operations::Limits::from_config(&self.config);
+        match ba_supervisor::operations::begin(
+            &self.opts.runtime_root,
+            &self.opts.session_id,
+            &incarnation,
+            &id,
+            admitted.cmd(),
+            admitted.params(),
+            expected,
+            limits,
+        ) {
+            Err(error) => Err(match error.reason() {
+                "session_capacity" => {
+                    CommandError::new(ErrorCode::SessionCapacity, error.to_string()).with_details(
+                        json!({
+                            "reason": "session_capacity",
+                            "operation_id": id,
+                        }),
+                    )
+                }
+                "operation_key_mismatch" | "operation_expired" | "operation_outcome_unknown" => {
+                    crate::server::journal_refusal(error.reason(), &id, error.record())
+                }
+                _ => CommandError::new(ErrorCode::InvalidState, error.to_string()),
+            }),
+            Ok(ba_supervisor::operations::Begin::Replay(record)) => Ok(JournalStart::Replay(
+                crate::server::journal_replay_outcome(&record),
+            )),
+            Ok(ba_supervisor::operations::Begin::Fresh(mut pending)) => {
+                if let Some(expected) = expected
+                    && let Err(conflict) = self.check_revision_guard(expected)
+                {
+                    // Refused without running: release the key for a genuine retry.
+                    let _ = pending.discard();
+                    return Err(conflict);
+                }
+                let generation_before = self.state.scene_generation.clone();
+                pending
+                    .mark_running(job_id, Some(&generation_before))
+                    .map_err(|e| {
+                        CommandError::new(ErrorCode::InvalidState, e.to_string()).with_details(
+                            json!({
+                                "reason": "operation_outcome_unknown",
+                                "operation_id": id,
+                            }),
+                        )
+                    })?;
+                Ok(JournalStart::Pending(Box::new(pending)))
+            }
+        }
+    }
+
+    /// Persist the terminal outcome before the reply/finish is delivered, so a lost
+    /// reply resolves through lookup or replay. A persistence failure replaces the
+    /// outcome with an unknown-outcome refusal rather than a reply that cannot replay.
+    fn journal_finish(
+        &self,
+        pending: ba_supervisor::operations::PendingOp,
+        result: &Result<Value, CommandError>,
+    ) -> Result<(), CommandError> {
+        let id = pending.record.id.clone();
+        let stored = match result {
+            Ok(value) => json!({"ok": true, "result": value}),
+            Err(error) => json!({"ok": false, "error": error.to_body()}),
+        };
+        let rolled_back = result.as_ref().is_err_and(|error| {
+            error
+                .details
+                .as_ref()
+                .and_then(|details| details.get("rolled_back"))
+                .and_then(Value::as_bool)
+                == Some(true)
+        });
+        // The resulting state is proven recovered only when it is the live scene
+        // (success) or a verified complete rollback put the prior scene back.
+        let recovered = result.is_ok() || rolled_back;
+        let generation_after = self.state.scene_generation.clone();
+        let finished = if result.is_ok() {
+            pending.complete(stored, Some(&generation_after), recovered)
+        } else {
+            pending.fail(stored, Some(&generation_after), recovered)
+        };
+        finished.map_err(|_| crate::server::journal_refusal("operation_outcome_unknown", &id, None))
+    }
+
+    /// A refused project-mode idle checkpoint: reopen admission, keep the dirty
+    /// author and its owned scratch live, retire the renderer, and retry parking
+    /// only after a meaningful change or a 30-second backoff (never every tick).
+    fn park_refused_recovery(&mut self, shared: &Shared, reason: &str) {
+        shared.abort_park();
+        self.park_retry_at = Some(Instant::now() + Duration::from_secs(30));
+        self.park_retry_seq = shared.work_sequence();
+        let renderer = if ba_commands::render_executor::retire() {
+            "renderer retired (exit observed)"
+        } else {
+            "renderer retirement requested but cleanup is incomplete (its handle and leases are retained)"
+        };
+        self.state.note_recovery_required(format!(
+            "idle checkpoint refused: {reason}; the live author and its owned scratch are \
+             retained and the {renderer}. No exact recovery copy exists \
+             yet: save, inspect, or discard explicitly."
+        ));
+        log(&format!(
+            "parking refused ({reason}); recovery required: author kept live, retry after backoff or state change"
+        ));
+    }
+
     /// `admitted` was validated as the request arrived (`server::admit`); nothing here checks it
     /// again.
     fn dispatch(&mut self, req: &Request, admitted: &Admitted) -> Response {
@@ -146,6 +343,34 @@ impl Actor {
                 .filter(|s| !s.is_empty())
                 .map(std::path::PathBuf::from),
         );
+        if let Err(error) = self.recovery_gate(admitted.cmd()) {
+            self.state.extensions_project = prev_ext;
+            return Response::err(
+                req.id.clone(),
+                error.to_body(),
+                started.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
+        let journal = match self.journal_start(admitted, None) {
+            Ok(JournalStart::Plain) => None,
+            Ok(JournalStart::Pending(pending)) => Some(*pending),
+            Ok(JournalStart::Replay(outcome)) => {
+                self.state.extensions_project = prev_ext;
+                let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+                return match outcome {
+                    Ok(value) => Response::ok(req.id.clone(), value, elapsed),
+                    Err(error) => Response::err(req.id.clone(), error.to_body(), elapsed),
+                };
+            }
+            Err(error) => {
+                self.state.extensions_project = prev_ext;
+                return Response::err(
+                    req.id.clone(),
+                    error.to_body(),
+                    started.elapsed().as_secs_f64() * 1000.0,
+                );
+            }
+        };
         let result = if handlers::config::is_control(admitted.cmd()) {
             // Config commands may consult scene state: evaluate what is pending first.
             if let Err(error) = ba_commands::eval::flush(&self.engine, &mut self.state) {
@@ -178,6 +403,20 @@ impl Actor {
                 &self.specs,
             )
         };
+        if let Some(pending) = journal
+            && let Err(error) = self.journal_finish(pending, &result)
+        {
+            self.state.extensions_project = prev_ext;
+            return Response::err(
+                req.id.clone(),
+                error.to_body(),
+                started.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
+        if result.is_ok() && admitted.cmd() == "session.save" {
+            // A successful save resets the failed-park backoff with the recovery flag.
+            self.park_retry_at = None;
+        }
         self.state.extensions_project = prev_ext;
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
         match result {
@@ -192,15 +431,47 @@ impl Actor {
             self.state.extensions_project = Some(ext_dir.clone());
         }
         let outcome = match &job.kind {
-            JobKind::Command(admitted) => self.handlers.run(
-                admitted,
-                &self.engine,
-                &mut self.state,
-                &mut self.config,
-                &self.specs,
-            ),
+            JobKind::Command(admitted) => {
+                if let Err(error) = self.recovery_gate(admitted.cmd()) {
+                    Err(error)
+                } else {
+                    // The revision guard and journal resolve here, at execution: a
+                    // queued mutation whose expected revision went stale while it
+                    // waited is refused before effects, and a duplicate keyed job
+                    // replays its recorded outcome instead of running again.
+                    match self.journal_start(admitted, Some(&job.id)) {
+                        Err(error) => Err(error),
+                        Ok(JournalStart::Replay(outcome)) => outcome,
+                        Ok(JournalStart::Plain) => self.handlers.run(
+                            admitted,
+                            &self.engine,
+                            &mut self.state,
+                            &mut self.config,
+                            &self.specs,
+                        ),
+                        Ok(JournalStart::Pending(pending)) => {
+                            let result = self.handlers.run(
+                                admitted,
+                                &self.engine,
+                                &mut self.state,
+                                &mut self.config,
+                                &self.specs,
+                            );
+                            match self.journal_finish(*pending, &result) {
+                                Ok(()) => result,
+                                Err(error) => Err(error),
+                            }
+                        }
+                    }
+                }
+            }
             JobKind::SelfTest { steps, step_ms } => self.selftest(*steps, *step_ms),
         };
+        if outcome.is_ok()
+            && matches!(&job.kind, JobKind::Command(admitted) if admitted.cmd() == "session.save")
+        {
+            self.park_retry_at = None;
+        }
         self.state.extensions_project = prev_ext;
         outcome
     }
@@ -237,10 +508,69 @@ impl Actor {
             .cancel_flag(&job_id)
             .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let queue = Arc::clone(&self.queue);
+        // Effective render budgets for a render job, resolved at execution from
+        // the admitted overrides over the live config (recorded for job status).
+        let effective_budget = match &job.kind {
+            JobKind::Command(admitted)
+                if matches!(
+                    admitted.cmd(),
+                    "render.frame" | "render.sequence" | "render.contact_sheet"
+                ) =>
+            {
+                let budget = admitted
+                    .render_budget()
+                    .map(|overrides| overrides.resolve(&self.config))
+                    .unwrap_or_else(|| ba_protocol::RenderBudgets::from_config(&self.config));
+                self.queue.set_render_budget(&job_id, Some(budget));
+                Some(budget)
+            }
+            _ => None,
+        };
+        // Queue budget: measured from acceptance (the record's creation), so
+        // scheduler/residency/slot/farm waiting behind earlier work counts. A
+        // job already past it at execution never runs.
+        if let Some(budget) = effective_budget
+            && budget.queue_ms > 0
+        {
+            let queued_ms = (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0.0, |d| d.as_secs_f64())
+                - job.created_at)
+                * 1000.0;
+            if queued_ms > budget.queue_ms as f64 {
+                let error = CommandError::new(
+                    ErrorCode::Timeout,
+                    format!(
+                        "render job exceeded its render_queue_timeout_ms budget while queued ({} ms > {} ms limit); it never ran",
+                        queued_ms as u64, budget.queue_ms
+                    ),
+                )
+                .with_details(json!({
+                    "stalled": false,
+                    "reason": "render_queue_timeout_ms",
+                    "phase": "queued",
+                    "elapsed_ms": queued_ms,
+                    "limit_ms": budget.queue_ms,
+                    "frames_done": 0,
+                    "total_frames": job.total_frames,
+                    "cleanup_state": "complete",
+                }));
+                log(&format!(
+                    "job {} refused at execution: {}",
+                    job_id, error.message
+                ));
+                self.queue
+                    .finish(&job_id, JobOutcome::Failed(error.to_body()));
+                return;
+            }
+        }
+        let budget_queue = Arc::clone(&self.queue);
+        let budget_job = job_id.clone();
         let scope = Arc::new(
             cmd_jobs::JobScope::new(job_id.clone(), Arc::clone(&cancel), move |event| {
                 queue.progress_event(event)
             })
+            .with_budget_sink(move |status| budget_queue.budget_status(&budget_job, status))
             .with_total_frames(job.total_frames),
         );
         log(&format!("job {} started: {}", job_id, job.cmd));
@@ -300,6 +630,7 @@ fn drain_jobs(actor: &mut Actor, shared: &Shared) {
         actor.refresh_config(shared);
         actor.run_job(job);
         shared.publish_config(&actor.config);
+        shared.publish_scene_generation(&actor.state.scene_generation);
     }
 }
 
@@ -364,6 +695,7 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
     };
     *shared.running.lock().unwrap_or_else(|e| e.into_inner()) = None;
     shared.publish_config(&actor.config);
+    shared.publish_scene_generation(&actor.state.scene_generation);
     let _ = reply.send(resp);
 }
 
@@ -416,6 +748,8 @@ pub(crate) fn run(
         config_generation: 0,
         queue: Arc::clone(&shared.queue),
         opts: opts.clone(),
+        park_retry_at: None,
+        park_retry_seq: 0,
     };
     log(&format!(
         "session '{}' ready (gpu={}, idle_shutdown={:?}, config={})",
@@ -425,6 +759,7 @@ pub(crate) fn run(
         status.path.display()
     ));
     shared.publish_config(&actor.config);
+    shared.publish_scene_generation(&actor.state.scene_generation);
 
     let mut handoff = None;
     let reason: &str = loop {
@@ -452,6 +787,17 @@ pub(crate) fn run(
             break reason;
         }
         if actor.should_idle_shutdown(&shared) {
+            // A refused project park backs off: retry only after a meaningful
+            // state/config/storage change (work sequence moved) or 30 s, never
+            // on every actor tick.
+            if actor.state.recovery_required
+                && actor
+                    .park_retry_at
+                    .is_some_and(|deadline| Instant::now() < deadline)
+                && shared.work_sequence() == actor.park_retry_seq
+            {
+                continue;
+            }
             if !(park_on_idle || opts.gpu) || shared.unclaimed().is_some() {
                 if shared.begin_idle_exit() {
                     break "idle timeout";
@@ -463,6 +809,10 @@ pub(crate) fn run(
                 match ba_supervisor::parking::transition(&opts.runtime_root, &opts.session_id) {
                     Ok(lock) => lock,
                     Err(e) => {
+                        if actor.state.retention_mode == ba_protocol::RetentionMode::Project {
+                            actor.park_refused_recovery(&shared, &e);
+                            continue;
+                        }
                         log(&format!("parking refused: {e}"));
                         if shared.begin_idle_exit() {
                             break "idle timeout";
@@ -532,6 +882,15 @@ pub(crate) fn run(
                     break "parked on idle timeout";
                 }
                 Err(reason) => {
+                    if actor.state.retention_mode == ba_protocol::RetentionMode::Project {
+                        // Project mode: the live author is the only copy of the
+                        // work. Keep it (and its owned scratch) serving, retire
+                        // the renderer, and report recovery-required instead of
+                        // exiting and losing the scene. Admission was reopened by
+                        // abort_park inside park_refused_recovery.
+                        actor.park_refused_recovery(&shared, &reason);
+                        continue;
+                    }
                     log(&format!("parking refused: {reason}"));
                     shared.stop_requested.store(true, Ordering::SeqCst);
                     break "idle timeout";

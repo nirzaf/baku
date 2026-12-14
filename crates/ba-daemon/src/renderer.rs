@@ -31,7 +31,11 @@ use stall::{Clock, Watch};
 mod tests;
 const CANCEL_POLL_MS: i32 = 20;
 const IDLE_POLL_MS: i32 = 100;
-const REAP_GRACE: Duration = Duration::from_secs(4);
+/// One absolute nonblocking reaping deadline shared by terminate, drop, retire,
+/// error and shutdown paths: a child that cannot be reaped inside it is retained
+/// (handle, leases, reservations) and reported incomplete, never waited on
+/// unboundedly and never entered a second blocking wait from Drop.
+const REAP_BUDGET: Duration = Duration::from_secs(2);
 const REAP_POLL: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -202,6 +206,21 @@ impl Lane {
                 self.terminate();
                 return Err(error);
             }
+            // Opt-in phase budgets, enforced only here on the isolated renderer:
+            // the author is never killed for an inline deadline.
+            if let Some(watch) = watch.as_deref()
+                && let Some(breach) = watch.budget_breach(self.clock.now())
+            {
+                let error = watch.budget_timeout(
+                    self.clock.now(),
+                    breach,
+                    self.child.id(),
+                    self.log.as_ref(),
+                );
+                crate::actor::log(&error.message);
+                self.terminate();
+                return Err(error);
+            }
             if !readable(&self.socket, CANCEL_POLL_MS).map_err(failure)? {
                 if activity.elapsed() < self.timeout {
                     continue;
@@ -233,6 +252,9 @@ impl Lane {
                     }
                     admission.update(queue);
                     if let Some(scope) = jobs::current_scope() {
+                        if let Some(watch) = watch.as_deref() {
+                            scope.record_budget_status(watch.budget_status(self.clock.now()));
+                        }
                         if e.stage == "render" || e.stage == render::CACHE_HIT_STAGE {
                             scope.record_frame_stage(
                                 e.frame,
@@ -255,15 +277,36 @@ impl Lane {
             }
         }
     }
-    fn terminate(&mut self) {
+    /// Poll for exit until `deadline`; true only when the exit was observed.
+    fn reap_until(&mut self, deadline: Instant) -> bool {
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return true,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(REAP_POLL);
+                }
+                Err(e) => {
+                    crate::actor::log(&format!("reap renderer: {e}"));
+                    return false;
+                }
+            }
+        }
+    }
+
+    /// Kill and reap within one absolute [`REAP_BUDGET`] deadline. Returns whether
+    /// the exit was observed; a still-live child is the caller's to retain and
+    /// report, never a reason to block unboundedly.
+    fn terminate(&mut self) -> bool {
+        let deadline = Instant::now() + REAP_BUDGET;
         if let Err(e) = self.child.kill()
             && !matches!(self.child.try_wait(), Ok(Some(_)))
         {
             crate::actor::log(&format!("terminate renderer: {e}"));
         }
-        if let Err(e) = self.child.wait() {
-            crate::actor::log(&format!("reap renderer: {e}"))
-        }
+        self.reap_until(deadline)
     }
     fn call(
         &mut self,
@@ -292,19 +335,16 @@ fn shutdown(s: &Stream, how: std::net::Shutdown) {
 impl Drop for Lane {
     fn drop(&mut self) {
         shutdown(&self.socket, std::net::Shutdown::Both);
-        let deadline = Instant::now() + REAP_GRACE;
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(REAP_POLL),
-                Err(e) => {
-                    crate::actor::log(&format!("renderer exit check: {e}"));
-                    break;
-                }
-                _ => break,
-            }
+        // The same single deadline as terminate: graceful poll first, then one
+        // kill inside the remaining budget. Drop never enters a second blocking
+        // wait; if the child outlives the deadline its handle drops with the
+        // lane and the caller's cleanup lease (when one was taken) retains the
+        // identity for supervisor reconciliation.
+        let deadline = Instant::now() + REAP_BUDGET;
+        if !self.reap_until(deadline) {
+            let _ = self.child.kill();
+            self.reap_until(deadline);
         }
-        self.terminate()
     }
 }
 
@@ -322,6 +362,13 @@ pub struct Local {
     /// The identity the last renderer that ran a task reported; kept when its lane retires.
     identity: Option<Value>,
     logs: Logs,
+    /// A retired lane whose child could not be reaped within the bound: its handle
+    /// (and the lane's reservations/staging) is retained while the author lives,
+    /// reaped from `tick`, and named in a cleanup lease for the supervisor.
+    orphan: Option<Lane>,
+    cleanup_incomplete: bool,
+    runtime_root: std::path::PathBuf,
+    last_scratch: Option<std::path::PathBuf>,
 }
 
 impl Local {
@@ -340,15 +387,75 @@ impl Local {
                 dir: ba_supervisor::logs_dir(&opts.runtime_root),
                 session: opts.session_id.clone(),
             },
+            orphan: None,
+            cleanup_incomplete: false,
+            runtime_root: opts.runtime_root.clone(),
+            last_scratch: None,
         }
     }
-    fn retire(&mut self) {
-        self.lane = None;
+
+    fn cleanup_lease_path(&self) -> std::path::PathBuf {
+        self.runtime_root
+            .join(format!("renderer-cleanup-{}.json", self.owner.session))
+    }
+
+    /// Persist the cleanup lease: verified process identity (renderer pid under this
+    /// author), the associated scratch/staging, and the session whose reservations
+    /// stay retained until the child exit is proven. The supervisor reconciles it at
+    /// cleanup: a live renderer keeps its scratch dirs, a proven-dead one clears it.
+    fn write_cleanup_lease(&self, renderer_pid: u32) {
+        let lease = json!({
+            "session": self.owner.session,
+            "renderer_pid": renderer_pid,
+            "author_pid": std::process::id(),
+            "scratch_dir": self.last_scratch,
+            "created_at": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+        });
+        let path = self.cleanup_lease_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = ba_supervisor::durable::write_atomic(&path, lease.to_string().as_bytes());
+    }
+
+    fn remove_cleanup_lease(&self) {
+        let _ = std::fs::remove_file(self.cleanup_lease_path());
+    }
+
+    /// Retire the lane with bounded reaping. True only when the exit was observed;
+    /// otherwise the lane handle is retained as `orphan`, a cleanup lease is
+    /// persisted, and cleanup is reported incomplete until `tick` reaps it.
+    fn retire(&mut self) -> bool {
         self.working = false;
+        let Some(mut lane) = self.lane.take() else {
+            gpu::renderer_state(
+                json!({"enabled":true,"backend":"lazy","cycles_device":self.cycles,"cleanup_incomplete":self.cleanup_incomplete}),
+                None,
+            );
+            return !self.cleanup_incomplete;
+        };
+        shutdown(&lane.socket, std::net::Shutdown::Both);
+        let exited = lane.terminate();
+        if exited {
+            drop(lane);
+            self.cleanup_incomplete = false;
+            self.remove_cleanup_lease();
+        } else {
+            let pid = lane.child.id();
+            self.orphan = Some(lane);
+            self.cleanup_incomplete = true;
+            self.write_cleanup_lease(pid);
+            crate::actor::log(&format!(
+                "renderer {pid} not reaped within the bound; handle and cleanup lease retained"
+            ));
+        }
         gpu::renderer_state(
-            json!({"enabled":true,"backend":"lazy","cycles_device":self.cycles}),
+            json!({"enabled":true,"backend":"lazy","cycles_device":self.cycles,"cleanup_incomplete":!exited}),
             None,
         );
+        exited
     }
     fn broken(&mut self, why: &str) -> CommandError {
         self.retire();
@@ -372,7 +479,12 @@ impl Local {
             }
         }
     }
-    fn status(&self, state: Value) {
+    fn status(&self, mut state: Value) {
+        if self.cleanup_incomplete
+            && let Some(object) = state.as_object_mut()
+        {
+            object.insert("cleanup_incomplete".into(), json!(true));
+        }
         gpu::renderer_state(state, self.lane.as_ref().map(|l| l.child.id()))
     }
 }
@@ -382,6 +494,13 @@ impl RenderExecutor for Local {
         self.cycles = config.cycles_device.clone();
         if !self.working {
             self.tick()
+        }
+        if self.orphan.is_some() {
+            // An unreaped renderer still holds its reservations and staging:
+            // refuse a replacement lane for this session until tick reaps it.
+            return Err(failure(
+                "previous renderer cleanup is incomplete; refusing a replacement renderer until it exits",
+            ));
         }
         if let Some(lane) = &mut self.lane {
             // Idle eviction can race the handshake. No render has been
@@ -398,7 +517,9 @@ impl RenderExecutor for Local {
                     self.retire();
                     return Err(e);
                 }
-                Err(_) => self.retire(),
+                Err(_) => {
+                    self.retire();
+                }
             }
         }
         let mut lane = Lane::start(&self.logs)?;
@@ -451,14 +572,17 @@ impl RenderExecutor for Local {
         }
     }
     fn execute(&mut self, task: Task) -> Result<Outcome, CommandError> {
+        self.last_scratch = Some(task.scratch.clone());
+        let budget = task.budget;
         let mut watch = matches!(
             task.op,
             Operation::Frame | Operation::Sequence | Operation::Sheet
         )
         .then(|| {
-            Watch::new(
+            Watch::with_budgets(
                 Duration::from_secs(task.config.render_stall_secs),
                 task.frames,
+                budget,
             )
         });
         let result = self.send(
@@ -482,30 +606,55 @@ impl RenderExecutor for Local {
     fn identity(&self) -> Option<Value> {
         self.identity.clone()
     }
+    fn retire(&mut self) -> bool {
+        // The inherent retire: bounded-reap the lane, retain an unreaped handle
+        // under its cleanup lease, and publish the lazy renderer state. The
+        // author stays live.
+        Local::retire(self)
+    }
     fn tick(&mut self) {
+        // Reap a retained orphan first: its exit clears the cleanup lease and
+        // the incomplete flag, and only then may a replacement lane be reserved.
+        if let Some(orphan) = self.orphan.as_mut()
+            && !matches!(orphan.child.try_wait(), Ok(None))
+        {
+            self.orphan = None;
+            self.cleanup_incomplete = false;
+            self.remove_cleanup_lease();
+            gpu::renderer_state(
+                json!({"enabled":true,"backend":"lazy","cycles_device":self.cycles,"cleanup_incomplete":false}),
+                None,
+            );
+        }
         let Some(lane) = self.lane.as_mut() else {
             return;
         };
         if std::mem::take(&mut self.working)
             && write_frame(&mut lane.socket, &Request::Idle).is_err()
         {
-            return self.retire();
+            self.retire();
+            return;
         }
         if !matches!(lane.child.try_wait(), Ok(None)) {
-            return self.retire();
+            self.retire();
+            return;
         }
         loop {
             match readable(&lane.socket, 0) {
                 Ok(false) => break,
                 Err(e) => {
                     crate::actor::log(&format!("renderer poll: {e}"));
-                    return self.retire();
+                    self.retire();
+                    return;
                 }
                 Ok(true) => match read_frame(&mut lane.socket) {
                     Ok(Some(Message::Status(state))) => {
                         gpu::renderer_state(state, Some(lane.child.id()))
                     }
-                    _ => return self.retire(),
+                    _ => {
+                        self.retire();
+                        return;
+                    }
                 },
             }
         }
@@ -575,8 +724,22 @@ impl Replica {
             return;
         }
         self.pressure_read = Instant::now();
-        let Some(missing) = gpu::vram_pressure(&self.config) else {
+        // Pressure is VRAM first (the historical case), then host memory: a fresh
+        // known reading below another render's host reserve makes this idle
+        // renderer the candidate to shed its render data either way.
+        let vram_missing = gpu::vram_pressure(&self.config);
+        let host_missing = if vram_missing.is_none() {
+            gpu::host_pressure(&self.config)
+        } else {
+            None
+        };
+        let Some(missing) = vram_missing.or(host_missing) else {
             return;
+        };
+        let resource = if vram_missing.is_some() {
+            "VRAM"
+        } else {
+            "host memory"
         };
         let longest = self.render_data.as_ref().is_some_and(|holder| {
             holder.longest_idle().unwrap_or_else(|e| {
@@ -598,7 +761,7 @@ impl Replica {
                 gpu::note_release(freed, ms, missing);
                 self.render_data = None;
                 crate::actor::log(&format!(
-                    "released GPU render data: a render elsewhere waits for {missing} MiB of VRAM; freed {} MiB in {ms:.0} ms (the next render here rebuilds it)",
+                    "released GPU render data: a render elsewhere waits for {missing} MiB of {resource}; freed {} MiB in {ms:.0} ms (the next render here rebuilds it)",
                     freed.map_or_else(|| "unmeasured".to_string(), |mib| mib.to_string()),
                 ));
             }
@@ -696,6 +859,11 @@ impl Replica {
         };
         self.revision = Some(rev);
         self.changed = changes;
+        // Explicit setup-complete transition for the author's budget timers:
+        // scene synchronisation is done, first-frame timing starts here.
+        if let Some(scope) = jobs::current_scope() {
+            scope.emit_stage("setup");
+        }
         if self.config.cycles_device != task.config.cycles_device {
             self.set_device(&task.config.cycles_device)?;
         }

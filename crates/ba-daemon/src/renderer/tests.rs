@@ -496,6 +496,7 @@ fn render(
         },
         frames,
         freestyle_scripts_trusted: false,
+        budget: ba_protocol::RenderBudgets::default(),
     })
 }
 

@@ -61,7 +61,112 @@ fn main() {
     std::process::exit(code);
 }
 
+/// Environment recorded with every measured run (see docs/benchmarks.md).
+fn environment(args: &cli::Args) -> Value {
+    let scene_digest = args.scene.as_ref().and_then(|path| {
+        let bytes = std::fs::read(path).ok()?;
+        // FNV-1a over the scene file: a fixture identity for comparability,
+        // not a security hash.
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in &bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Some(format!("fnv1a:{hash:016x}:{}B", bytes.len()))
+    });
+    json!({
+        "baku": {
+            "commit": std::env::var("BAKU_BUILD_COMMIT").unwrap_or_else(|_| "unknown".to_string()),
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "cpu_count": std::thread::available_parallelism().map_or(0, |n| n.get()),
+        "cpu_model": cpu_model(),
+        "scene_digest": scene_digest,
+        "seed": "toy-fixed",
+        "measurement": "wall-clock, process-local (std::time::Instant)",
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn cpu_model() -> String {
+    if let Ok(text) = std::fs::read_to_string("/proc/cpuinfo") {
+        for line in text.lines() {
+            if let Some((_, model)) = line.split_once(':')
+                && line.starts_with("model name")
+            {
+                return model.trim().to_string();
+            }
+        }
+    }
+    "unknown".to_string()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cpu_model() -> String {
+    "unknown".to_string()
+}
+
+fn compare_files(
+    baseline_path: &std::path::Path,
+    candidate_path: &std::path::Path,
+    out: &mut impl Write,
+) -> i32 {
+    let load = |path: &std::path::Path| -> Result<Report, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("{} is not a ba-bench JSON report: {e}", path.display()))?;
+        Report::from_json(&value)
+    };
+    let (baseline, candidate) = match (load(baseline_path), load(candidate_path)) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    match report::compare_reports(&baseline, &candidate) {
+        Err(error) => {
+            eprintln!("error: comparison invalid: {error}");
+            1
+        }
+        Ok(compared) => {
+            let _ = writeln!(
+                out,
+                "| Scene | Metric | Baseline p50 | Candidate p50 | Delta % |"
+            );
+            let _ = writeln!(out, "| --- | --- | ---: | ---: | ---: |");
+            if let Some(rows) = compared["comparisons"].as_array() {
+                for row in rows {
+                    let _ = writeln!(
+                        out,
+                        "| {} | `{}` | {} {} | {} {} | {:+.1} |",
+                        row["scene"].as_str().unwrap_or_default(),
+                        row["metric"].as_str().unwrap_or_default(),
+                        row["baseline_p50"],
+                        row["unit"].as_str().unwrap_or_default(),
+                        row["candidate_p50"],
+                        row["unit"].as_str().unwrap_or_default(),
+                        row["delta_pct"].as_f64().unwrap_or(0.0),
+                    );
+                }
+            }
+            if let Some(warnings) = compared["warnings"].as_array() {
+                for warning in warnings {
+                    let _ = writeln!(out, "warning: {}", warning.as_str().unwrap_or_default());
+                }
+            }
+            0
+        }
+    }
+}
+
 fn run(args: &cli::Args, out: &mut impl Write) -> i32 {
+    if let Some((baseline, candidate)) = &args.compare {
+        return compare_files(baseline, candidate, out);
+    }
     let out_dir = args
         .out_dir
         .clone()
@@ -85,6 +190,7 @@ fn run(args: &cli::Args, out: &mut impl Write) -> i32 {
             "probe": !args.no_probe,
             "out_dir": out_dir.display().to_string(),
         }),
+        environment: environment(args),
         ..Default::default()
     };
 

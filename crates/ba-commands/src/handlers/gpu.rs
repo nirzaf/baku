@@ -206,6 +206,10 @@ pub struct Settings {
     probe: fn() -> Option<u64>,
     /// This process's VRAM (MiB), for its reservation and stored peak.
     used: fn() -> Option<u64>,
+    /// Host RAM reserve (MiB) for the host-memory gate (config host_min_available_mib).
+    host_min_available_mib: u64,
+    /// Host available-memory probe (MiB).
+    host_probe: fn() -> Option<u64>,
 }
 
 /// Admission settings for a command in this daemon, or None when its renders take no slot.
@@ -229,6 +233,8 @@ pub fn settings_for(config: &BaConfig, gpu_engine: bool, pool_worker: bool) -> O
         cpu_renders: config.gpu_slots_for_cpu_renders,
         probe: gpu_slot::system_free_mib,
         used: own_vram_mib,
+        host_min_available_mib: config.host_min_available_mib,
+        host_probe: ba_supervisor::resources::host_available_mib,
     })
 }
 
@@ -256,9 +262,12 @@ pub fn expected_peak_mib() -> u64 {
     }
 }
 
-/// This process's VRAM on every GPU (MiB): 0 when NVML lists it nowhere, None without NVML.
+/// This process's VRAM on the admission device (the first GPU, the one
+/// `query_gpu_memory` scopes free VRAM to) in MiB: 0 when NVML lists it nowhere,
+/// None without NVML or when the measurement is incomplete. Cross-device totals
+/// are never subtracted from one device's capacity.
 fn own_vram_mib() -> Option<u64> {
-    ba_supervisor::vram::process_vram_mib()
+    ba_supervisor::vram::process_vram_mib_first_device()
         .map(|by_pid| by_pid.get(&std::process::id()).copied().unwrap_or(0))
 }
 
@@ -339,6 +348,12 @@ fn live_admission() -> Option<(usize, u64)> {
     super::config::live_config().map(|(_, c)| (c.gpu_slots, c.gpu_min_free_mib))
 }
 
+/// The current host reserve from the live config (ba-daemon), so a queued request
+/// follows a changed setting. None (no live config) keeps the request's own.
+fn live_host_min() -> Option<u64> {
+    super::config::live_config().map(|(_, c)| c.host_min_available_mib)
+}
+
 struct Scope {
     settings: Option<Settings>,
     held: Option<Admission>,
@@ -351,6 +366,7 @@ thread_local! {
 }
 
 static VRAM_UNKNOWN_WARNED: AtomicBool = AtomicBool::new(false);
+static HOST_UNKNOWN_WARNED: AtomicBool = AtomicBool::new(false);
 
 /// A GPU render was admitted here since the daemon last gave its render data back.
 static HOLDS_RENDER_DATA: AtomicBool = AtomicBool::new(false);
@@ -378,6 +394,23 @@ pub fn vram_pressure(config: &BaConfig) -> Option<u64> {
     let settings = settings(config, true)?;
     let mut probe = settings.probe;
     gpu_slot::vram_pressure(&settings.prefix, &mut probe)
+        .ok()
+        .flatten()
+}
+
+/// The most host memory (MiB) a request waiting on the host reserve in this daemon's
+/// GPU queue still misses, by the gate's own test; None when nobody waits on host
+/// memory, the gate is off, or the reading does not judge.
+pub fn host_pressure(config: &BaConfig) -> Option<u64> {
+    let settings = settings(config, true)?;
+    if settings.host_min_available_mib == 0 {
+        return None;
+    }
+    let gate = ba_supervisor::resources::HostGate::new(
+        settings.host_min_available_mib,
+        settings.host_probe,
+    );
+    gpu_slot::host_pressure(&settings.prefix, &gate)
         .ok()
         .flatten()
 }
@@ -582,6 +615,14 @@ pub fn acquire() -> Result<(), CommandError> {
     request.holder_lock = LIFE_LOCK.get().cloned();
     request.priority = settings.priority;
     request.refresh = Some(live_admission);
+    request.host_min_available_mib = settings.host_min_available_mib;
+    request.host_gate = Some(std::sync::Arc::new(
+        ba_supervisor::resources::HostGate::new(
+            settings.host_min_available_mib,
+            settings.host_probe,
+        ),
+    ));
+    request.host_refresh = Some(live_host_min);
     // What this render may still allocate: the expected peak minus what this process holds.
     let peak = expected_peak_mib();
     request.expected_mib = peak.saturating_sub((settings.used)().unwrap_or(0));
@@ -623,6 +664,17 @@ pub fn acquire() -> Result<(), CommandError> {
         eprintln!("[baku] warning: {message}");
         warnings.push(json!({"code": "VRAM_UNKNOWN", "message": message}));
     }
+    if admission.host_check == gpu_slot::HostCheck::Skipped
+        && !HOST_UNKNOWN_WARNED.swap(true, Ordering::SeqCst)
+    {
+        let message = format!(
+            "Host available memory could not be judged ({}), so host_min_available_mib ({} MiB) is not checked before this render; GPU slots and the VRAM check still apply.",
+            admission.host_reason.unwrap_or("unavailable"),
+            settings.host_min_available_mib
+        );
+        eprintln!("[baku] warning: {message}");
+        warnings.push(json!({"code": "HOST_MEMORY_UNKNOWN", "message": message}));
+    }
     let report = json!({
         "slot": admission.slot.index,
         "slots": admission.slots,
@@ -633,6 +685,9 @@ pub fn acquire() -> Result<(), CommandError> {
         "reserved_mib": admission.reservation.as_ref().map(|_| request.expected_mib),
         "others_reserved_mib": admission.others_reserved_mib,
         "vram_check": admission.vram_check.as_str(),
+        "host_available_mib": admission.host_available_mib,
+        "host_check": admission.host_check.as_str(),
+        "host_reason": admission.host_reason,
         "warnings": warnings,
     });
     if let Some(reservation) = &admission.reservation {
@@ -777,6 +832,10 @@ fn note_wait(waiting: gpu_slot::Waiting, settings: &Settings) -> Value {
         gpu_slot::WaitReason::Vram => format!(
             "first in the queue at {} of {}, waiting until {} MiB of VRAM stay free beyond the running renders' reservations (config.gpu_min_free_mib)",
             waiting.position, waiting.queued, settings.min_free_mib
+        ),
+        gpu_slot::WaitReason::HostMem => format!(
+            "first in the queue at {} of {}, waiting until host available memory reaches {} MiB (config.host_min_available_mib)",
+            waiting.position, waiting.queued, settings.host_min_available_mib
         ),
     };
     eprintln!(
@@ -943,6 +1002,8 @@ mod tests {
             cpu_renders: false,
             probe: || None,
             used: || None,
+            host_min_available_mib: 0,
+            host_probe: || None,
         };
         (settings, Tmp(dir))
     }

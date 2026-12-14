@@ -16,6 +16,7 @@ pub use detail::{accepts_detail, detail_param, more_schema};
 pub use registry::SpecRegistry;
 pub use reset::ResetSpec;
 pub use schema::{CommandExample, CommandPlane, CommandSpec};
+pub use specs::{RENDER_BUDGET_COMMANDS, accepts_operation};
 pub use validator::{
     Invalid, accepted_params, check, coerce_params, edit_distance, fix_for, similar_params,
     validate_params,
