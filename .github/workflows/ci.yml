@@ -38,7 +38,20 @@ jobs:
       - name: Supervisor (parking retention, journal, resources, receipt)
         run: cargo test --locked -p ba-supervisor
       - name: Blender-linked crates compile (no SDK link)
-        run: cargo check --locked -p ba-commands -p ba-daemon -p ba-bench --all-targets
+        shell: bash
+        run: |
+          # blender-sys' build script requires a libbaku file to exist on Unix
+          # even for `cargo check` (which never links); an empty stub suffices
+          # there. Windows MSVC returns before the existence check.
+          if [ "$RUNNER_OS" = Linux ]; then stub=libbaku.so;
+          elif [ "$RUNNER_OS" = macOS ]; then stub=libbaku.dylib;
+          else stub=""; fi
+          if [ -n "$stub" ]; then
+            mkdir -p "$RUNNER_TEMP/stub-lib"
+            : > "$RUNNER_TEMP/stub-lib/$stub"
+            echo "BAKU_LIB_DIR=$RUNNER_TEMP/stub-lib" >> "$GITHUB_ENV"
+          fi
+          cargo check --locked -p ba-commands -p ba-daemon -p ba-bench --all-targets
       - name: Release planner fixtures (offline)
         shell: bash
         run: bash tools/test-release-plan.sh

@@ -223,18 +223,28 @@ fn linux_meminfo() -> Option<(u64, u64)> {
 }
 
 #[cfg(target_os = "macos")]
+// libc marks the Mach host-self accessor deprecated in favour of the `mach2`
+// crate; adding a dependency for one call is not worth it, and the underlying
+// `mach_host_self` trap remains the documented way to name the host port here.
+#[allow(deprecated)]
 fn macos_memory() -> Option<(u64, u64)> {
     use std::mem::size_of;
     // vm_statistics64: free + inactive + speculative pages are available for reuse
     // without pressure; purgeable pages are counted in free already on modern macOS.
     // SAFETY: `vm_statistics64_data_t` is a plain kernel-filled struct; the buffer is
     // zero-initialized by the kernel on a successful call and count is set in/out.
+    // libc spells the info buffer as `*mut c_int` (an integer_t array view).
     unsafe {
         let mut stats: libc::vm_statistics64_data_t = std::mem::zeroed();
         let mut count = (size_of::<libc::vm_statistics64_data_t>() / size_of::<u32>())
             as libc::mach_msg_type_number_t;
         let host = libc::mach_host_self();
-        let rc = libc::host_statistics64(host, libc::HOST_VM_INFO64, &mut stats, &mut count);
+        let rc = libc::host_statistics64(
+            host,
+            libc::HOST_VM_INFO64,
+            &mut stats as *mut libc::vm_statistics64_data_t as *mut libc::c_int,
+            &mut count,
+        );
         if rc != libc::KERN_SUCCESS {
             return None;
         }
