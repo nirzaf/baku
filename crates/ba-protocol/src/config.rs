@@ -32,6 +32,11 @@ pub const ENV_OVERRIDES: &[&str] = &[
     "BAKU_SCRIPT_MAX_SOURCE_BYTES",
     "BAKU_SCRIPT_MODULE_PATHS",
     "BAKU_TASKS",
+    "BAKU_RENDER_SETUP_TIMEOUT_MS",
+    "BAKU_RENDER_FIRST_FRAME_TIMEOUT_MS",
+    "BAKU_RENDER_ENCODE_TIMEOUT_MS",
+    "BAKU_RENDER_ACTIVE_TIMEOUT_MS",
+    "BAKU_RENDER_QUEUE_TIMEOUT_MS",
 ];
 
 /// Default number of machine-wide GPU slots (config gpu_slots).
@@ -54,7 +59,148 @@ pub const PARKED_TTL_SECS_CEILING: u64 = 604_800;
 
 /// Host policy keys: machine-wide limits read only from the host config file. A session may
 /// not override one (a per-session override could raise a shared limit for everyone).
-pub const HOST_POLICY_KEYS: &[&str] = &["max_gpu_sessions", "max_parked_bytes", "parked_ttl_secs"];
+pub const HOST_POLICY_KEYS: &[&str] = &[
+    "max_gpu_sessions",
+    "max_parked_bytes",
+    "parked_ttl_secs",
+    "retention_mode",
+    "host_min_available_mib",
+    "operation_max_records",
+    "operation_max_bytes",
+];
+
+/// Default per-logical-session cap on durable live-mutation operation records (config
+/// operation_max_records): intents, retained terminal results and tombstones together.
+pub const DEFAULT_OPERATION_MAX_RECORDS: usize = 4096;
+/// Hard ceiling for config operation_max_records.
+pub const OPERATION_MAX_RECORDS_CEILING: usize = 1_000_000;
+/// Default per-logical-session byte budget for operation records (config
+/// operation_max_bytes), 64 MiB.
+pub const DEFAULT_OPERATION_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Hard ceiling for config operation_max_bytes (1 TiB).
+pub const OPERATION_MAX_BYTES_CEILING: u64 = 1 << 40;
+/// Hard ceiling for config host_min_available_mib (1 TiB of reserved host memory).
+pub const HOST_MIN_AVAILABLE_MIB_CEILING: u64 = 1_048_576;
+/// Hard ceiling for each render-budget timeout in milliseconds (24 hours).
+pub const RENDER_BUDGET_MS_CEILING: u64 = 86_400_000;
+
+/// The five opt-in render-budget timeouts (config `render_*_timeout_ms`, per-job
+/// `render_budget`): 0 disables that budget. The queue budget starts at acceptance; the
+/// others measure isolated-renderer work only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RenderBudgets {
+    pub setup_ms: u64,
+    pub first_frame_ms: u64,
+    pub encode_ms: u64,
+    pub active_ms: u64,
+    pub queue_ms: u64,
+}
+
+impl RenderBudgets {
+    /// The configured budgets from a [`BaConfig`].
+    pub fn from_config(config: &BaConfig) -> Self {
+        Self {
+            setup_ms: config.render_setup_timeout_ms,
+            first_frame_ms: config.render_first_frame_timeout_ms,
+            encode_ms: config.render_encode_timeout_ms,
+            active_ms: config.render_active_timeout_ms,
+            queue_ms: config.render_queue_timeout_ms,
+        }
+    }
+
+    /// Effective budgets for one job: an explicit per-job value wins (explicit 0 disables
+    /// that budget for the job); an omitted field inherits the configured value.
+    pub fn resolve(
+        config: &BaConfig,
+        setup_ms: Option<u64>,
+        first_frame_ms: Option<u64>,
+        encode_ms: Option<u64>,
+        active_ms: Option<u64>,
+        queue_ms: Option<u64>,
+    ) -> Self {
+        let base = Self::from_config(config);
+        Self {
+            setup_ms: setup_ms.unwrap_or(base.setup_ms),
+            first_frame_ms: first_frame_ms.unwrap_or(base.first_frame_ms),
+            encode_ms: encode_ms.unwrap_or(base.encode_ms),
+            active_ms: active_ms.unwrap_or(base.active_ms),
+            queue_ms: queue_ms.unwrap_or(base.queue_ms),
+        }
+    }
+
+    /// The config key names, in documentation order.
+    pub const KEYS: [&'static str; 5] = [
+        "render_setup_timeout_ms",
+        "render_first_frame_timeout_ms",
+        "render_encode_timeout_ms",
+        "render_active_timeout_ms",
+        "render_queue_timeout_ms",
+    ];
+
+    /// Validate one budget value (integers 0..=86_400_000); `field` names it in the error.
+    pub fn validate_value(field: &str, value: u64) -> Result<(), String> {
+        if value > RENDER_BUDGET_MS_CEILING {
+            return Err(format!(
+                "{field} must be 0..={RENDER_BUDGET_MS_CEILING} (got {value})"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// How parked checkpoints are retained (config `retention_mode`, host policy).
+///
+/// `project` (the default) protects dirty/unsaved work from TTL expiry and quota
+/// eviction: a project user must never lose the only copy of unsaved work to a timer.
+/// `scratch` keeps the previous behaviour, where every parked entry is TTL-eligible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RetentionMode {
+    #[default]
+    Project,
+    Scratch,
+}
+
+impl RetentionMode {
+    /// Parse `"project"` or `"scratch"`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "project" => Some(Self::Project),
+            "scratch" => Some(Self::Scratch),
+            _ => None,
+        }
+    }
+
+    /// The config word: `"project"` or `"scratch"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Project => "project",
+            Self::Scratch => "scratch",
+        }
+    }
+}
+
+impl std::fmt::Display for RetentionMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for RetentionMode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for RetentionMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "retention_mode must be \"project\" or \"scratch\" (got {raw:?})"
+            ))
+        })
+    }
+}
 
 /// Cycles device names accepted by config.cycles_device. AUTO picks the
 /// first entry of [`CYCLES_AUTO_ORDER`] that has a usable device on this machine.
@@ -228,6 +374,35 @@ pub struct BaConfig {
     /// Host policy, host config file only: expire a parked session unclaimed for this many
     /// seconds, oldest parked first; 0 never expires.
     pub parked_ttl_secs: u64,
+    /// Host policy, host config file only: how parked checkpoints are retained. `project`
+    /// (default) protects dirty/unsaved work from TTL expiry and quota eviction; `scratch`
+    /// keeps the previous all-eligible TTL behaviour. Captured per logical session at
+    /// creation; a later host-default change applies only to new sessions and never
+    /// downgrades an existing protected checkpoint.
+    pub retention_mode: RetentionMode,
+    /// Host policy, host config file only: host RAM (MiB) that render admission keeps free;
+    /// a fresh known reading below this defers new renders. 0 disables the gate. Unknown,
+    /// unsupported, failed or stale readings skip only this gate (with the reason exposed).
+    pub host_min_available_mib: u64,
+    /// Host policy, host config file only: durable live-mutation operation records kept
+    /// per logical session (intents, retained results, tombstones). Positive.
+    pub operation_max_records: usize,
+    /// Host policy, host config file only: byte budget for those operation records.
+    pub operation_max_bytes: u64,
+    /// Opt-in renderer setup budget in ms (spawn/init + scene sync, before the first frame);
+    /// 0 disables. Enforced only on the isolated renderer, never on the author.
+    pub render_setup_timeout_ms: u64,
+    /// Opt-in first-frame budget in ms (setup-complete to first completed frame; a fully
+    /// cached plan completes it without a new frame); 0 disables.
+    pub render_first_frame_timeout_ms: u64,
+    /// Opt-in encode budget in ms (explicit encode transitions only); 0 disables.
+    pub render_encode_timeout_ms: u64,
+    /// Opt-in active-total budget in ms (setup + render + encode, pauses while queued);
+    /// 0 disables. Separate from default_timeout_ms (the active script budget).
+    pub render_active_timeout_ms: u64,
+    /// Opt-in queue budget in ms (acceptance to residency admission, accumulating
+    /// scheduler, residency, slot and farm waits); 0 disables.
+    pub render_queue_timeout_ms: u64,
 }
 
 impl Default for BaConfig {
@@ -257,6 +432,15 @@ impl Default for BaConfig {
             max_gpu_sessions: DEFAULT_MAX_GPU_SESSIONS,
             max_parked_bytes: DEFAULT_MAX_PARKED_BYTES,
             parked_ttl_secs: DEFAULT_PARKED_TTL_SECS,
+            retention_mode: RetentionMode::Project,
+            host_min_available_mib: 0,
+            operation_max_records: DEFAULT_OPERATION_MAX_RECORDS,
+            operation_max_bytes: DEFAULT_OPERATION_MAX_BYTES,
+            render_setup_timeout_ms: 0,
+            render_first_frame_timeout_ms: 0,
+            render_encode_timeout_ms: 0,
+            render_active_timeout_ms: 0,
+            render_queue_timeout_ms: 0,
         }
     }
 }
@@ -317,6 +501,43 @@ impl BaConfig {
                 self.parked_ttl_secs
             ));
         }
+        if self.host_min_available_mib > HOST_MIN_AVAILABLE_MIB_CEILING {
+            return Err(format!(
+                "host_min_available_mib must be 0..={HOST_MIN_AVAILABLE_MIB_CEILING} (got {})",
+                self.host_min_available_mib
+            ));
+        }
+        if !(1..=OPERATION_MAX_RECORDS_CEILING).contains(&self.operation_max_records) {
+            return Err(format!(
+                "operation_max_records must be 1..={OPERATION_MAX_RECORDS_CEILING} (got {})",
+                self.operation_max_records
+            ));
+        }
+        if self.operation_max_bytes == 0 || self.operation_max_bytes > OPERATION_MAX_BYTES_CEILING {
+            return Err(format!(
+                "operation_max_bytes must be 1..={OPERATION_MAX_BYTES_CEILING} (got {})",
+                self.operation_max_bytes
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check the five render-budget timeouts (each 0..=86_400_000, 0 disabling that budget).
+    /// Session-settable keys are also range-checked in `config.set` and per-job extraction;
+    /// this covers values that arrive through the config file.
+    pub fn validate_render_budgets(&self) -> Result<(), String> {
+        for (field, value) in [
+            ("render_setup_timeout_ms", self.render_setup_timeout_ms),
+            (
+                "render_first_frame_timeout_ms",
+                self.render_first_frame_timeout_ms,
+            ),
+            ("render_encode_timeout_ms", self.render_encode_timeout_ms),
+            ("render_active_timeout_ms", self.render_active_timeout_ms),
+            ("render_queue_timeout_ms", self.render_queue_timeout_ms),
+        ] {
+            RenderBudgets::validate_value(field, value)?;
+        }
         Ok(())
     }
 
@@ -326,6 +547,10 @@ impl BaConfig {
         self.max_gpu_sessions = DEFAULT_MAX_GPU_SESSIONS;
         self.max_parked_bytes = DEFAULT_MAX_PARKED_BYTES;
         self.parked_ttl_secs = DEFAULT_PARKED_TTL_SECS;
+        self.retention_mode = RetentionMode::Project;
+        self.host_min_available_mib = 0;
+        self.operation_max_records = DEFAULT_OPERATION_MAX_RECORDS;
+        self.operation_max_bytes = DEFAULT_OPERATION_MAX_BYTES;
     }
 
     /// The GPU admission priority of `session` (config gpu_priority): its exact name, else the
@@ -545,6 +770,22 @@ impl BaConfig {
         if let Some(value) = clean(&mut get, "BAKU_TASKS") {
             self.tasks = parse_bool("BAKU_TASKS", &value)?;
         }
+        if let Some(value) = clean(&mut get, "BAKU_RENDER_SETUP_TIMEOUT_MS") {
+            self.render_setup_timeout_ms = parse_env("BAKU_RENDER_SETUP_TIMEOUT_MS", &value)?;
+        }
+        if let Some(value) = clean(&mut get, "BAKU_RENDER_FIRST_FRAME_TIMEOUT_MS") {
+            self.render_first_frame_timeout_ms =
+                parse_env("BAKU_RENDER_FIRST_FRAME_TIMEOUT_MS", &value)?;
+        }
+        if let Some(value) = clean(&mut get, "BAKU_RENDER_ENCODE_TIMEOUT_MS") {
+            self.render_encode_timeout_ms = parse_env("BAKU_RENDER_ENCODE_TIMEOUT_MS", &value)?;
+        }
+        if let Some(value) = clean(&mut get, "BAKU_RENDER_ACTIVE_TIMEOUT_MS") {
+            self.render_active_timeout_ms = parse_env("BAKU_RENDER_ACTIVE_TIMEOUT_MS", &value)?;
+        }
+        if let Some(value) = clean(&mut get, "BAKU_RENDER_QUEUE_TIMEOUT_MS") {
+            self.render_queue_timeout_ms = parse_env("BAKU_RENDER_QUEUE_TIMEOUT_MS", &value)?;
+        }
         if let Some(value) = clean(&mut get, "BAKU_SCRIPT_MAX_SOURCE_BYTES") {
             self.script_max_source_bytes = parse_env("BAKU_SCRIPT_MAX_SOURCE_BYTES", &value)?;
         }
@@ -676,5 +917,69 @@ mod tests {
                 "{key} must be in the serialized config"
             );
         }
+    }
+
+    #[test]
+    fn retention_render_budget_and_operation_defaults() {
+        let cfg = BaConfig::default();
+        assert_eq!(cfg.retention_mode, RetentionMode::Project);
+        assert_eq!(cfg.retention_mode.as_str(), "project");
+        assert_eq!(
+            RetentionMode::parse("scratch"),
+            Some(RetentionMode::Scratch)
+        );
+        assert_eq!(RetentionMode::parse("bogus"), None);
+        assert_eq!(
+            cfg.host_min_available_mib, 0,
+            "host-memory gate starts disabled"
+        );
+        assert_eq!(cfg.operation_max_records, 4096);
+        assert_eq!(cfg.operation_max_bytes, 67_108_864);
+        let budgets = RenderBudgets::from_config(&cfg);
+        assert_eq!(
+            budgets,
+            RenderBudgets::default(),
+            "every budget starts disabled"
+        );
+        assert!(cfg.validate_render_budgets().is_ok());
+
+        let mut bad = cfg.clone();
+        bad.operation_max_records = 0;
+        assert!(bad.validate_host_policy().is_err());
+        bad.operation_max_records = cfg.operation_max_records;
+        bad.operation_max_bytes = 0;
+        assert!(bad.validate_host_policy().is_err());
+        bad.operation_max_bytes = cfg.operation_max_bytes;
+        bad.host_min_available_mib = HOST_MIN_AVAILABLE_MIB_CEILING + 1;
+        assert!(bad.validate_host_policy().is_err());
+        bad.host_min_available_mib = 0;
+        bad.reset_host_policy();
+        assert_eq!(bad.retention_mode, RetentionMode::Project);
+
+        bad.render_active_timeout_ms = RENDER_BUDGET_MS_CEILING + 1;
+        assert!(bad.validate_render_budgets().is_err());
+        bad.render_active_timeout_ms = RENDER_BUDGET_MS_CEILING;
+        assert!(bad.validate_render_budgets().is_ok());
+
+        // Per-job resolution: explicit wins (0 disables), omitted inherits.
+        let resolved = RenderBudgets::resolve(&cfg, Some(0), None, Some(5), None, Some(9));
+        assert_eq!(resolved.setup_ms, 0);
+        assert_eq!(resolved.encode_ms, 5);
+        assert_eq!(resolved.queue_ms, 9);
+        assert_eq!(resolved.active_ms, 0);
+
+        let scratch: BaConfig = serde_json::from_str(r#"{"retention_mode":"scratch"}"#).unwrap();
+        assert_eq!(scratch.retention_mode, RetentionMode::Scratch);
+        assert!(
+            serde_json::from_str::<BaConfig>(r#"{"retention_mode":"keep"}"#).is_err(),
+            "an unknown retention_mode is a config error, not a silent default"
+        );
+        let mut env_cfg = BaConfig::default();
+        env_cfg
+            .apply_env_overrides_with(|name| {
+                (name == "BAKU_RENDER_QUEUE_TIMEOUT_MS").then(|| "250".to_string())
+            })
+            .unwrap();
+        assert_eq!(env_cfg.render_queue_timeout_ms, 250);
     }
 }

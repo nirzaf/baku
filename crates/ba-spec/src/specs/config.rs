@@ -1,14 +1,16 @@
 use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use ba_protocol::config::{
     CYCLES_DEVICES, DEFAULT_FILE_ROLLBACK_MAX_BYTES, DEFAULT_GPU_SLOTS, DEFAULT_MAX_GPU_SESSIONS,
-    DEFAULT_MAX_PARKED_BYTES, DEFAULT_PARKED_TTL_SECS, DEFAULT_RENDER_STALL_SECS,
-    DEFAULT_SCRIPT_MAX_SOURCE_BYTES, DEFAULT_SHADER_CACHE_SIZE, FILE_ROLLBACK_MAX_BYTES_CEILING,
-    HOST_POLICY_KEYS, MAX_GPU_SESSIONS_CEILING, MAX_PARKED_BYTES_CEILING, PARKED_TTL_SECS_CEILING,
-    SCRIPT_MAX_SOURCE_BYTES_CEILING, SHADER_CACHE_SIZE_CEILING,
+    DEFAULT_MAX_PARKED_BYTES, DEFAULT_OPERATION_MAX_BYTES, DEFAULT_OPERATION_MAX_RECORDS,
+    DEFAULT_PARKED_TTL_SECS, DEFAULT_RENDER_STALL_SECS, DEFAULT_SCRIPT_MAX_SOURCE_BYTES,
+    DEFAULT_SHADER_CACHE_SIZE, FILE_ROLLBACK_MAX_BYTES_CEILING, HOST_MIN_AVAILABLE_MIB_CEILING,
+    HOST_POLICY_KEYS, MAX_GPU_SESSIONS_CEILING, MAX_PARKED_BYTES_CEILING,
+    OPERATION_MAX_BYTES_CEILING, OPERATION_MAX_RECORDS_CEILING, PARKED_TTL_SECS_CEILING,
+    RENDER_BUDGET_MS_CEILING, SCRIPT_MAX_SOURCE_BYTES_CEILING, SHADER_CACHE_SIZE_CEILING,
 };
 use serde_json::{Value, json};
 
-const CONFIG_KEYS: [&str; 21] = [
+const CONFIG_KEYS: [&str; 30] = [
     "gpu",
     "default_engine",
     "cycles_device",
@@ -27,9 +29,18 @@ const CONFIG_KEYS: [&str; 21] = [
     "script_module_paths",
     "file_rollback_max_bytes",
     "tasks",
+    "render_setup_timeout_ms",
+    "render_first_frame_timeout_ms",
+    "render_encode_timeout_ms",
+    "render_active_timeout_ms",
+    "render_queue_timeout_ms",
     "max_gpu_sessions",
     "max_parked_bytes",
     "parked_ttl_secs",
+    "retention_mode",
+    "host_min_available_mib",
+    "operation_max_records",
+    "operation_max_bytes",
 ];
 
 /// Keys config.set accepts. Host policy keys are read from the host config file only: a
@@ -170,6 +181,68 @@ fn config_properties() -> Value {
             "maximum": PARKED_TTL_SECS_CEILING,
             "default": DEFAULT_PARKED_TTL_SECS,
             "description": "On each park, expire older checkpoints after this many seconds, including unsaved edits. 0 disables expiry. User saves are never deleted."
+        },
+        "retention_mode": {
+            "type": "string",
+            "enum": ["project", "scratch"],
+            "default": "project",
+            "description": "Host policy: how parked checkpoints are retained. project protects dirty/unsaved work from TTL expiry and quota eviction (clean saved checkpoints stay evictable); scratch keeps the previous behaviour where every parked entry is TTL-eligible. Captured per logical session at creation: later changes apply to new sessions only and never downgrade a protected checkpoint. max_parked_bytes is a committed-payload limit, not a peak-disk guarantee."
+        },
+        "host_min_available_mib": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": HOST_MIN_AVAILABLE_MIB_CEILING,
+            "default": 0,
+            "description": "Host policy: host RAM (MiB) render admission keeps free. A fresh known host-memory reading below this defers new renders in the same fair queue; unknown, unsupported, failed or stale readings skip only this gate with the reason exposed (slot limits stay active). 0 disables. Env BAKU_GPU_MIN_FREE_MIB is the separate VRAM headroom."
+        },
+        "operation_max_records": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": OPERATION_MAX_RECORDS_CEILING,
+            "default": DEFAULT_OPERATION_MAX_RECORDS,
+            "description": "Host policy: durable live-mutation operation records kept per logical session (intents, retained terminal results and tombstones). A new keyed mutation is refused with SESSION_CAPACITY before effects when no record capacity can be reserved; reads, receipt lookup and recovery stay available."
+        },
+        "operation_max_bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": OPERATION_MAX_BYTES_CEILING,
+            "default": DEFAULT_OPERATION_MAX_BYTES,
+            "description": "Host policy: byte budget for a logical session's operation records. Terminal results replay for 24 hours; after expiry a compact tombstone keeps the key from looking fresh."
+        },
+        "render_setup_timeout_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": RENDER_BUDGET_MS_CEILING,
+            "default": 0,
+            "description": "Opt-in budget in ms for isolated-renderer setup (start after residency admission, including scene synchronisation, until the explicit setup-complete transition). 0 disables. Env BAKU_RENDER_SETUP_TIMEOUT_MS. Per-job render_budget overrides; explicit 0 disables for that job."
+        },
+        "render_first_frame_timeout_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": RENDER_BUDGET_MS_CEILING,
+            "default": 0,
+            "description": "Opt-in budget in ms from setup-complete to the first actual completed frame. A plan with no cache misses (or a verified fully cached result) completes it without a new frame. 0 disables. Env BAKU_RENDER_FIRST_FRAME_TIMEOUT_MS."
+        },
+        "render_encode_timeout_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": RENDER_BUDGET_MS_CEILING,
+            "default": 0,
+            "description": "Opt-in budget in ms for the encode phase, measured between its explicit transitions. 0 disables. Env BAKU_RENDER_ENCODE_TIMEOUT_MS."
+        },
+        "render_active_timeout_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": RENDER_BUDGET_MS_CEILING,
+            "default": 0,
+            "description": "Opt-in active-total budget in ms (setup + render + encode; pauses while queued). Separate from default_timeout_ms, which remains the active script budget. 0 disables. Env BAKU_RENDER_ACTIVE_TIMEOUT_MS."
+        },
+        "render_queue_timeout_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": RENDER_BUDGET_MS_CEILING,
+            "default": 0,
+            "description": "Opt-in queue budget in ms from acceptance, accumulating scheduler, residency-admission, render-slot and farm waits. 0 disables. Env BAKU_RENDER_QUEUE_TIMEOUT_MS."
         }
     })
 }
@@ -199,7 +272,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "config.get".into(),
             category: "config".into(),
             summary: "Effective configuration and defaults. → session.info: session state.".into(),
-            description: "Use config.set for session values. max_gpu_sessions, max_parked_bytes and parked_ttl_secs are host policy: edit the host config file.".into(),
+            description: "Use config.set for session values. max_gpu_sessions, max_parked_bytes, parked_ttl_secs, retention_mode, host_min_available_mib, operation_max_records and operation_max_bytes are host policy: edit the host config file.".into(),
             side_effects: "".into(),
             cost_hint: "Cheap.".into(),
             params_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),

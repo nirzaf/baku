@@ -40,6 +40,11 @@ pub struct Task {
     /// trust belongs to the scene: the lane applies it for this task alone and drops it straight
     /// after, so a warm worker never keeps one document's grant for the next.
     pub freestyle_scripts_trusted: bool,
+    /// Effective per-job render budgets (config values resolved with any `render_budget`
+    /// overrides at admission). Private to the author/renderer messages; the wire
+    /// envelope is unchanged. Disabled (0) budgets keep the pre-budget watchdog behaviour.
+    #[serde(default)]
+    pub budget: ba_protocol::RenderBudgets,
 }
 
 pub enum Outcome {
@@ -72,6 +77,15 @@ pub trait RenderExecutor {
     fn configure(&mut self, device: &str) -> Result<(), CommandError>;
     fn execute(&mut self, task: Task) -> Result<Outcome, CommandError>;
     fn tick(&mut self);
+    /// Retire the resident renderer lane now, releasing its resources while the author
+    /// (and its owned scratch) stays live. Used when a project-mode idle checkpoint is
+    /// refused: the CPU author keeps the only copy of the work, the renderer goes.
+    /// Returns whether the renderer's exit was observed within the reaping bound;
+    /// false means termination was requested but cleanup is incomplete.
+    /// Default: no renderer to retire (true).
+    fn retire(&mut self) -> bool {
+        true
+    }
     /// The identity of the renderer that last ran a task for this session (GPU, driver, compute
     /// runtimes, Cycles devices), as that renderer reported it; None before the first. Never
     /// reserves or starts a renderer.
@@ -93,6 +107,29 @@ pub fn tick() {
             e.tick()
         }
     })
+}
+/// [`RenderExecutor::retire`] of the installed executor; true without one.
+pub fn retire() -> bool {
+    EXECUTOR.with_borrow_mut(|e| e.as_deref_mut().is_none_or(|e| e.retire()))
+}
+
+thread_local! {
+    /// The `render_budget` overrides of the command currently running on this thread,
+    /// set by `HandlerRegistry::run` from its `Admitted` and restored after. Render
+    /// handlers dispatch through here without seeing the admitted originals.
+    static TASK_BUDGET: RefCell<Option<crate::RenderBudgetParams>> = const { RefCell::new(None) };
+}
+
+/// Install this command's render-budget overrides for nested render dispatches,
+/// returning the previous value to restore.
+pub fn set_task_budget(
+    budget: Option<crate::RenderBudgetParams>,
+) -> Option<crate::RenderBudgetParams> {
+    TASK_BUDGET.with(|slot| slot.replace(budget))
+}
+
+pub fn task_budget() -> Option<crate::RenderBudgetParams> {
+    TASK_BUDGET.with_borrow(|slot| *slot)
 }
 fn using<T>(
     f: impl FnOnce(&mut dyn RenderExecutor) -> Result<T, CommandError>,
@@ -207,6 +244,9 @@ fn dispatch_timed(
             config: ctx.config.clone(),
             frames,
             freestyle_scripts_trusted: ctx.state.freestyle_scripts_trusted,
+            budget: task_budget()
+                .map(|overrides| overrides.resolve(ctx.config))
+                .unwrap_or_else(|| ba_protocol::RenderBudgets::from_config(ctx.config)),
         };
         if same && let Some(delta) = ctx.state.mirror.delta() {
             let started = Instant::now();

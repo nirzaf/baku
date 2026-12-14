@@ -1,8 +1,14 @@
 //! The daemon's life lock is the only restore claim. An atomic manifest
 //! makes a checksummed generation visible. It stays current until the new
 //! worker has loaded and verified the document, then is consumed before READY.
-//! Only commits collect old payloads: TTL applies to all documents, while
-//! quota pressure alone cannot discard protected edits.
+//! Only commits collect old payloads. Quota pressure alone cannot discard
+//! protected edits in either mode. TTL collects every document under the
+//! `scratch` retention mode; under `project` retention a protected
+//! (dirty/unsaved) checkpoint is exempt from TTL as well, while clean,
+//! replaceable saved checkpoints stay eligible. The mode captured for a
+//! checkpoint is persisted in its manifest (legacy manifests without one
+//! follow the current host mode, so existing dirty work migrates to project
+//! protection when the host default is `project`).
 use crate::durable::{self, FNV_OFFSET, FNV_PRIME, now_secs};
 use crate::paths::{ensure_private_dir, validate_session_id};
 use crate::process::FileLock;
@@ -45,6 +51,10 @@ struct Manifest {
     state: String,
     /// Sole unsaved/dirty copy: protected from early quota collection until TTL.
     protected: bool,
+    /// Retention mode captured for this checkpoint (`project`/`scratch`); absent in
+    /// manifests written before the field existed (migrated by the current host mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retention_mode: Option<String>,
     /// Always `checkpoints/<generation>`; anything else fails verification.
     checkpoint: String,
     files: Vec<FileEntry>,
@@ -57,6 +67,7 @@ struct Manifest {
 struct Limits {
     max_bytes: u64,
     ttl_secs: u64,
+    retention_mode: ba_protocol::RetentionMode,
 }
 
 #[derive(Debug, Clone)]
@@ -122,7 +133,21 @@ fn commit_with(
     private_dir(&staging)?;
     let target = dir.join("checkpoints").join(generation.to_string());
     let publish = (|| {
-        let metadata = write(&staging)?;
+        let mut metadata = write(&staging)?;
+        // Capture the retention mode in the checkpoint metadata itself (the writer may
+        // already carry the mode captured when its logical session was created; a later
+        // host-default change must not downgrade this checkpoint to scratch).
+        let captured_mode = metadata
+            .get("retention_mode")
+            .and_then(Value::as_str)
+            .filter(|mode| matches!(*mode, "project" | "scratch"))
+            .map(str::to_owned)
+            .unwrap_or_else(|| limits.retention_mode.as_str().to_string());
+        if let Some(object) = metadata.as_object_mut() {
+            object
+                .entry("retention_mode".to_string())
+                .or_insert_with(|| Value::String(captured_mode.clone()));
+        }
         let files = scan_tree(&staging, true)?;
         if files.is_empty() {
             return Err(format!(
@@ -140,6 +165,7 @@ fn commit_with(
             updated_at: now,
             state: STATE_PARKED.into(),
             protected: protected || metadata_protected(&metadata),
+            retention_mode: Some(captured_mode),
             checkpoint: format!("checkpoints/{generation}"),
             files,
             total_bytes,
@@ -593,6 +619,22 @@ fn limits(config: &BaConfig) -> Limits {
     Limits {
         max_bytes: config.max_parked_bytes,
         ttl_secs: config.parked_ttl_secs,
+        retention_mode: config.retention_mode,
+    }
+}
+
+/// Whether TTL expiry must spare this checkpoint: it holds protected (dirty/unsaved)
+/// work and its effective retention mode is `project`. The effective mode is the one
+/// captured in the manifest; legacy manifests without one follow the current host
+/// mode (migration), and an unrecognised captured value is never project protection.
+fn project_protected(manifest: &Manifest, limits: &Limits) -> bool {
+    if !manifest.protected && !metadata_protected(&manifest.metadata) {
+        return false;
+    }
+    match manifest.retention_mode.as_deref() {
+        Some("project") => true,
+        Some("scratch") => false,
+        _ => limits.retention_mode == ba_protocol::RetentionMode::Project,
     }
 }
 
@@ -758,6 +800,13 @@ fn check_manifest(dir: &Path, id: &str, manifest: &Manifest) -> Res<()> {
             "INVALID_STATE: parked session '{id}' is in state '{}'",
             manifest.state
         ));
+    }
+    if let Some(mode) = &manifest.retention_mode {
+        if !matches!(mode.as_str(), "project" | "scratch") {
+            return Err(format!(
+                "INVALID_STATE: parked session '{id}' has unknown retention_mode '{mode}'"
+            ));
+        }
     }
     if !dir.join(&manifest.checkpoint).starts_with(dir) {
         return Err(format!(
@@ -1125,6 +1174,11 @@ fn gc_locked(root: &Path, limits: &Limits, incoming: &str, need: u64) -> Res<()>
                 if limits.ttl_secs == 0 || now < m.updated_at.saturating_add(limits.ttl_secs) {
                     continue;
                 }
+                // Project retention: the sole unsaved copy never expires by timer;
+                // clean saved checkpoints remain eligible in both modes.
+                if project_protected(m, limits) {
+                    continue;
+                }
             } else {
                 if limits.max_bytes == 0 || used.saturating_add(need) <= limits.max_bytes {
                     break;
@@ -1260,10 +1314,20 @@ mod tests {
         dir
     }
 
+    /// Legacy scratch-retention limits: the pre-`retention_mode` behaviour these
+    /// tests were written against (TTL collects protected entries too).
     fn limits(max_bytes: u64, ttl_secs: u64) -> Limits {
         Limits {
             max_bytes,
             ttl_secs,
+            retention_mode: ba_protocol::RetentionMode::Scratch,
+        }
+    }
+
+    fn limits_project(max_bytes: u64, ttl_secs: u64) -> Limits {
+        Limits {
+            retention_mode: ba_protocol::RetentionMode::Project,
+            ..limits(max_bytes, ttl_secs)
         }
     }
 
@@ -1455,6 +1519,112 @@ mod tests {
         acknowledge_expiry(&root, "keep").unwrap();
         assert_eq!(worker_gpu(&root, "keep").unwrap(), None);
         assert!(parked(&root, "fresh").unwrap().is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn project_retention_keeps_dirty_work_beyond_ttl_but_expires_clean_saves() {
+        let root = temp_root();
+        // Project mode (the default): a protected checkpoint is never TTL-collected.
+        let mut config = BaConfig::default();
+        assert_eq!(config.retention_mode, ba_protocol::RetentionMode::Project);
+        config.parked_ttl_secs = 10;
+        commit(&root, "dirty", &config, true, |dir| scene(dir, b"aaaa")).unwrap();
+        assert_eq!(manifest(&root, "dirty")["retention_mode"], json!("project"));
+        commit(&root, "clean", &config, false, |dir| scene(dir, b"bbbb")).unwrap();
+        age_manifest(&root, "dirty", 100);
+        age_manifest(&root, "clean", 100);
+        // A later commit runs collection: dirty survives, the clean save expires.
+        commit(&root, "fresh", &config, false, |dir| scene(dir, b"cccc")).unwrap();
+        assert!(
+            parked(&root, "dirty").unwrap().is_some(),
+            "project work expired by TTL"
+        );
+        assert!(
+            parked(&root, "clean").unwrap().is_none(),
+            "clean save was not collected"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn scratch_retention_expires_the_equivalent_protected_checkpoint() {
+        let root = temp_root();
+        commit_scene(&root, "dirty", limits_project(u64::MAX, 10), true, b"aaaa");
+        // Downgraded manifests stay scratch even under a project host default:
+        // rewrite the captured mode as scratch (a session created under scratch).
+        let path = session(&root, "dirty").join("manifest.json");
+        let mut value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        value["retention_mode"] = json!("scratch");
+        value["metadata"]["retention_mode"] = json!("scratch");
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        age_manifest(&root, "dirty", 100);
+        commit_scene(&root, "fresh", limits_project(u64::MAX, 10), false, b"bbbb");
+        assert!(
+            parked(&root, "dirty").unwrap().is_none(),
+            "scratch-captured checkpoint must keep legacy TTL behaviour"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_manifest_without_retention_mode_migrates_to_project_protection() {
+        let root = temp_root();
+        commit_scene(&root, "legacy", limits_project(u64::MAX, 10), true, b"aaaa");
+        // Simulate a pre-retention_mode manifest: drop the field everywhere.
+        let path = session(&root, "legacy").join("manifest.json");
+        let mut value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        value.as_object_mut().unwrap().remove("retention_mode");
+        value["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("retention_mode");
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        age_manifest(&root, "legacy", 100);
+        // Under a project host the legacy dirty checkpoint is protected...
+        commit_scene(&root, "probe", limits_project(u64::MAX, 10), false, b"bbbb");
+        assert!(
+            parked(&root, "legacy").unwrap().is_some(),
+            "legacy dirty work was not migrated"
+        );
+        // ...and under scratch it keeps the previous TTL behaviour.
+        age_manifest(&root, "probe", 100);
+        commit_scene(&root, "fresh", limits(u64::MAX, 10), false, b"cccc");
+        assert!(parked(&root, "legacy").unwrap().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn project_quota_exhaustion_refuses_without_deleting_protected_bytes() {
+        let root = temp_root();
+        commit_scene(&root, "dirty", limits_project(7, 0), true, b"aaaa");
+        let err = commit_with(&root, "new", limits_project(7, 0), false, |dir| {
+            scene(dir, b"bbbb")
+        })
+        .unwrap_err();
+        assert!(err.contains("SESSION_CAPACITY"), "{err}");
+        assert!(parked(&root, "dirty").unwrap().is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn corrupt_retention_mode_is_quarantined_not_collected() {
+        let root = temp_root();
+        commit_scene(&root, "a", limits_project(u64::MAX, 10), true, b"aaaa");
+        let path = session(&root, "a").join("manifest.json");
+        let mut value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        value["retention_mode"] = json!("forever");
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        age_manifest(&root, "a", 100);
+        assert!(
+            parked(&root, "a").is_err(),
+            "unknown retention must fail closed"
+        );
+        commit_scene(&root, "fresh", limits_project(u64::MAX, 10), false, b"bbbb");
+        // Quarantined: not a valid parked entry, but its payload stays on disk;
+        // corruption is never treated as permission to collect it.
+        assert_eq!(list(&root).unwrap(), vec!["fresh".to_string()]);
+        assert!(path.exists(), "quarantined manifest was deleted");
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -58,7 +58,7 @@ pub fn merge_into(mut spec: CommandSpec) -> CommandSpec {
 /// Insert the keys into an object schema (so a root `anyOf` schema still lists them)
 /// and into each object branch of its `anyOf`/`oneOf`/`allOf` (a branch that
 /// closes its properties would reject them).
-fn add_properties(schema: &mut Value, extra: &Map<String, Value>) {
+pub(crate) fn add_properties(schema: &mut Value, extra: &Map<String, Value>) {
     let Some(obj) = schema.as_object_mut() else {
         return;
     };

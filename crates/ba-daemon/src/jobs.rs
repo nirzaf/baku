@@ -142,6 +142,19 @@ pub struct JobRecord {
     pub result: Option<Value>,
     pub error: Option<ErrorBody>,
     pub events: Vec<ProgressEvent>,
+    /// Effective render budgets for a render job (set by the actor at execution from
+    /// the admitted overrides over the live config); None for other jobs.
+    pub render_budget: Option<ba_protocol::RenderBudgets>,
+    /// Current phase for job status (`queued`, `setup`, `render`, `encode`, `done`,
+    /// `cancelling`, derived from the stage stream and budget snapshots).
+    pub phase: String,
+    /// Last author-reported active time (setup+render+encode, excluding queue waits).
+    pub active_ms: Option<f64>,
+    /// Milliseconds since the last meaningful progress at the last budget snapshot.
+    pub last_progress_ms: Option<f64>,
+    /// Renderer cleanup outcome for the job's render (`complete`, or
+    /// `incomplete` while an unreaped renderer is still retained).
+    pub cleanup_state: String,
 }
 
 impl JobRecord {
@@ -190,6 +203,16 @@ struct SavedJob {
     error: Option<ErrorBody>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     events: Vec<ProgressEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    render_budget: Option<ba_protocol::RenderBudgets>,
+    #[serde(default)]
+    phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_progress_ms: Option<f64>,
+    #[serde(default)]
+    cleanup_state: String,
 }
 
 impl SavedJob {
@@ -216,6 +239,11 @@ impl SavedJob {
             result: job.result.clone(),
             error: job.error.clone(),
             events: job.events.clone(),
+            render_budget: job.render_budget,
+            phase: job.phase.clone(),
+            active_ms: job.active_ms,
+            last_progress_ms: job.last_progress_ms,
+            cleanup_state: job.cleanup_state.clone(),
         }
     }
 
@@ -277,6 +305,19 @@ impl SavedJob {
             result: self.result,
             error: self.error,
             events,
+            render_budget: self.render_budget,
+            phase: if self.phase.is_empty() {
+                "done".to_string()
+            } else {
+                self.phase
+            },
+            active_ms: self.active_ms,
+            last_progress_ms: self.last_progress_ms,
+            cleanup_state: if self.cleanup_state.is_empty() {
+                "complete".to_string()
+            } else {
+                self.cleanup_state
+            },
         })
     }
 }
@@ -426,6 +467,11 @@ impl JobQueue {
             result: None,
             error: None,
             events: Vec::new(),
+            render_budget: None,
+            phase: "queued".to_string(),
+            active_ms: None,
+            last_progress_ms: None,
+            cleanup_state: "complete".to_string(),
         };
         g.jobs.insert(id.clone(), record.clone());
         g.order.push(id.clone());
@@ -461,6 +507,7 @@ impl JobQueue {
             }
             job.last_frame = event.frame;
             job.stage = event.stage.clone();
+            job.phase = phase_for_stage(&event.stage).to_string();
             job.events.push(event.clone());
             if job.events.len() > MAX_EVENTS_PER_JOB {
                 let excess = job.events.len() - MAX_EVENTS_PER_JOB;
@@ -508,6 +555,47 @@ impl JobQueue {
             drop(g);
             self.changed.notify_all();
             return Some(record);
+        }
+    }
+
+    /// Record the effective render budgets of a job (set by the actor at execution).
+    pub fn set_render_budget(&self, job_id: &str, budget: Option<ba_protocol::RenderBudgets>) {
+        if let Some(job) = self.lock().jobs.get_mut(job_id) {
+            job.render_budget = budget;
+        }
+    }
+
+    /// Record an author-side render budget snapshot (phase, queued/active time, last
+    /// meaningful progress) on a running job, for job-status views. Terminal jobs
+    /// keep their final phase.
+    pub fn budget_status(&self, job_id: &str, status: Value) {
+        let mut g = self.lock();
+        let Some(job) = g.jobs.get_mut(job_id) else {
+            return;
+        };
+        if job.state.is_terminal() {
+            return;
+        }
+        if let Some(phase) = status.get("phase").and_then(Value::as_str) {
+            job.phase = phase.to_string();
+        }
+        job.active_ms = status
+            .get("active_ms")
+            .and_then(Value::as_f64)
+            .or(job.active_ms);
+        job.last_progress_ms = status
+            .get("last_progress_ms")
+            .and_then(Value::as_f64)
+            .or(job.last_progress_ms);
+        if let Some(budget) = status.get("render_budgets") {
+            let parse = |key: &str| budget.get(key).and_then(Value::as_u64).unwrap_or(0);
+            job.render_budget = Some(ba_protocol::RenderBudgets {
+                setup_ms: parse("render_setup_timeout_ms"),
+                first_frame_ms: parse("render_first_frame_timeout_ms"),
+                encode_ms: parse("render_encode_timeout_ms"),
+                active_ms: parse("render_active_timeout_ms"),
+                queue_ms: parse("render_queue_timeout_ms"),
+            });
         }
     }
 
@@ -979,6 +1067,18 @@ fn queue_position(g: &Inner, job: &JobRecord) -> Option<usize> {
     Some(ahead)
 }
 
+/// Map a progress stage to the job-status phase name.
+fn phase_for_stage(stage: &str) -> &'static str {
+    match stage {
+        "queued" | "gpu_wait" | "farm_wait" => "queued",
+        "setup" => "setup",
+        "encode" => "encode",
+        "encoded" => "done",
+        "cancelling" => "cancelling",
+        _ => "render",
+    }
+}
+
 fn job_view(job: &JobRecord, detailed: bool, position: Option<usize>) -> Value {
     let duration_ms = job.total_ms.unwrap_or_else(|| match job.started_at {
         Some(started) => round3((now_secs() - started) * 1000.0),
@@ -1007,6 +1107,22 @@ fn job_view(job: &JobRecord, detailed: bool, position: Option<usize>) -> Value {
         "finished_at": job.finished_at.map(round3),
         "elapsed_ms": duration_ms,
         "queued_ms": queued_ms,
+        "phase": match job.state {
+            JobState::Queued => "queued",
+            JobState::Running => job.phase.as_str(),
+            JobState::Succeeded | JobState::Failed => "done",
+            JobState::Cancelled => "cancelled",
+        },
+        "active_ms": job.active_ms.unwrap_or(duration_ms),
+        "last_progress_ms": job.last_progress_ms,
+        "render_budget": job.render_budget.map(|b| json!({
+            "render_setup_timeout_ms": b.setup_ms,
+            "render_first_frame_timeout_ms": b.first_frame_ms,
+            "render_encode_timeout_ms": b.encode_ms,
+            "render_active_timeout_ms": b.active_ms,
+            "render_queue_timeout_ms": b.queue_ms,
+        })),
+        "cleanup_state": job.cleanup_state,
     });
     // The running job's GPU wait (only one runs per daemon): its place in the queue and holders.
     if job.state == JobState::Running

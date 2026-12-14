@@ -76,13 +76,31 @@ impl Drop for Job {
 }
 
 fn reap_failed_spawn(child: &mut Child) {
+    // The same bounded reaping as the lane's terminate: one absolute deadline,
+    // polling try_wait; never an unbounded wait on a failed spawn.
     if let Err(e) = child.kill()
         && !matches!(child.try_wait(), Ok(Some(_)))
     {
         crate::actor::log(&format!("terminate uninitialized renderer: {e}"));
     }
-    if let Err(e) = child.wait() {
-        crate::actor::log(&format!("reap uninitialized renderer: {e}"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    crate::actor::log(
+                        "reap uninitialized renderer: still running after the reaping deadline; its handle is dropped",
+                    );
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => {
+                crate::actor::log(&format!("reap uninitialized renderer: {e}"));
+                return;
+            }
+        }
     }
 }
 

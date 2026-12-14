@@ -76,6 +76,41 @@ pub struct HandlerRegistry {
     names: Vec<String>,
 }
 
+/// The validated `operation` control extracted from a mutating scene command's params:
+/// a durable idempotency key and/or an expected-revision guard for this one top-level
+/// operation. Either field may be present; at least one is. Ordinary params never see it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationControl {
+    pub id: Option<String>,
+    pub expected_revision: Option<String>,
+}
+
+/// The validated per-job `render_budget` overrides extracted from a render command's
+/// params. Each field is the explicit per-job value (explicit 0 disables that budget
+/// for the job); None inherits the configured value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RenderBudgetParams {
+    pub setup_ms: Option<u64>,
+    pub first_frame_ms: Option<u64>,
+    pub encode_ms: Option<u64>,
+    pub active_ms: Option<u64>,
+    pub queue_ms: Option<u64>,
+}
+
+impl RenderBudgetParams {
+    /// Effective budgets for one render: explicit overrides over the configured values.
+    pub fn resolve(&self, config: &BaConfig) -> ba_protocol::RenderBudgets {
+        ba_protocol::RenderBudgets::resolve(
+            config,
+            self.setup_ms,
+            self.first_frame_ms,
+            self.encode_ms,
+            self.active_ms,
+            self.queue_ms,
+        )
+    }
+}
+
 /// A request [`HandlerRegistry::admit`] accepted: its command has a handler and its params, read
 /// as the spec's types, match the spec. Only `admit` makes one, so whatever runs one
 /// ([`HandlerRegistry::run`]) needs no validation of its own.
@@ -84,6 +119,10 @@ pub struct Admitted {
     cmd: String,
     /// Coerced to the spec's types, job-submission keys removed.
     params: Value,
+    /// Validated `operation` control, extracted from the params before queueing.
+    operation: Option<OperationControl>,
+    /// Validated per-job `render_budget` overrides, extracted like job options.
+    render_budget: Option<RenderBudgetParams>,
 }
 
 impl Admitted {
@@ -94,6 +133,141 @@ impl Admitted {
     pub fn params(&self) -> &Value {
         &self.params
     }
+
+    pub fn operation(&self) -> Option<&OperationControl> {
+        self.operation.as_ref()
+    }
+
+    pub fn render_budget(&self) -> Option<RenderBudgetParams> {
+        self.render_budget
+    }
+}
+
+fn validation(message: impl Into<String>) -> CommandError {
+    CommandError::new(ErrorCode::ValidationError, message.into())
+}
+
+/// Strip the `VALIDATION_ERROR:` code prefix supervisor validators put on their strings:
+/// a `CommandError` carries its code in the struct, not the message.
+fn validation_from_supervisor(error: String) -> CommandError {
+    let message = error
+        .strip_prefix("VALIDATION_ERROR:")
+        .map(str::trim)
+        .unwrap_or(&error);
+    validation(message.to_string())
+}
+
+fn extract_operation(
+    spec: &ba_spec::CommandSpec,
+    params: &mut Value,
+) -> Result<Option<OperationControl>, CommandError> {
+    let Some(object) = params.as_object_mut() else {
+        return Ok(None);
+    };
+    let Some(raw) = object.remove("operation") else {
+        return Ok(None);
+    };
+    if !ba_spec::accepts_operation(spec) {
+        return Err(validation(
+            "the operation control is only accepted on scene-mutating commands (script.run, session.open, session.reset, scene writes)",
+        ));
+    }
+    if handlers::script::in_script() {
+        return Err(validation(
+            "operation controls cannot be sent by a nested script.run call; nested mutations inherit the outer operation",
+        ));
+    }
+    let Some(fields) = raw.as_object() else {
+        return Err(validation(
+            "operation must be an object with id and/or expected_revision",
+        ));
+    };
+    for key in fields.keys() {
+        if !matches!(key.as_str(), "id" | "expected_revision") {
+            return Err(validation(format!(
+                "operation field '{key}' is not supported (want id, expected_revision)"
+            )));
+        }
+    }
+    let id = match fields.get("id") {
+        None => None,
+        Some(Value::String(id)) => {
+            ba_supervisor::operations::validate_operation_id(id)
+                .map_err(validation_from_supervisor)?;
+            Some(id.clone())
+        }
+        Some(_) => return Err(validation("operation.id must be a string")),
+    };
+    let expected_revision = match fields.get("expected_revision") {
+        None => None,
+        Some(Value::String(token)) => {
+            ba_supervisor::operations::Revision::parse(token)
+                .map_err(validation_from_supervisor)?;
+            Some(token.clone())
+        }
+        Some(_) => return Err(validation("operation.expected_revision must be a string")),
+    };
+    if id.is_none() && expected_revision.is_none() {
+        return Err(validation(
+            "operation needs at least one of id or expected_revision",
+        ));
+    }
+    Ok(Some(OperationControl {
+        id,
+        expected_revision,
+    }))
+}
+
+fn extract_render_budget(
+    spec: &ba_spec::CommandSpec,
+    params: &mut Value,
+) -> Result<Option<RenderBudgetParams>, CommandError> {
+    let Some(object) = params.as_object_mut() else {
+        return Ok(None);
+    };
+    let Some(raw) = object.remove("render_budget") else {
+        return Ok(None);
+    };
+    if !ba_spec::RENDER_BUDGET_COMMANDS.contains(&spec.name.as_str()) {
+        return Err(validation(
+            "render_budget is only accepted on render.frame, render.contact_sheet and render.sequence",
+        ));
+    }
+    let Some(fields) = raw.as_object() else {
+        return Err(validation(
+            "render_budget must be an object of budget timeouts in ms",
+        ));
+    };
+    let mut budget = RenderBudgetParams::default();
+    let slot = |key: &str| -> Result<Option<u64>, CommandError> {
+        match fields.get(key) {
+            None => Ok(None),
+            Some(value) => {
+                let n = value.as_u64().ok_or_else(|| {
+                    validation(format!(
+                        "render_budget.{key} must be a non-negative integer (ms)"
+                    ))
+                })?;
+                ba_protocol::RenderBudgets::validate_value(&format!("render_budget.{key}"), n)
+                    .map_err(validation)?;
+                Ok(Some(n))
+            }
+        }
+    };
+    for key in fields.keys() {
+        if !ba_protocol::RenderBudgets::KEYS.contains(&key.as_str()) {
+            return Err(validation(format!(
+                "render_budget field '{key}' is not supported (want {})",
+                ba_protocol::RenderBudgets::KEYS.join(", ")
+            )));
+        }
+    }
+    budget.setup_ms = slot("render_setup_timeout_ms")?;
+    budget.first_frame_ms = slot("render_first_frame_timeout_ms")?;
+    budget.encode_ms = slot("render_encode_timeout_ms")?;
+    budget.active_ms = slot("render_active_timeout_ms")?;
+    budget.queue_ms = slot("render_queue_timeout_ms")?;
+    Ok(Some(budget))
 }
 
 impl HandlerRegistry {
@@ -167,10 +341,16 @@ impl HandlerRegistry {
             );
         }
         // Job-submission keys are the daemon's; the handler sees only its own params.
-        let (_, params) = handlers::jobs::extract_job_options(&clean_params);
+        let (_, mut params) = handlers::jobs::extract_job_options(&clean_params);
+        // Operation and render-budget controls are validated and extracted here, before
+        // queueing, so neither ever reaches a handler or Blender as a scene parameter.
+        let operation = extract_operation(&spec, &mut params)?;
+        let render_budget = extract_render_budget(&spec, &mut params)?;
         Ok(Admitted {
             cmd: cmd.to_string(),
             params,
+            operation,
+            render_budget,
         })
     }
 
@@ -194,6 +374,11 @@ impl HandlerRegistry {
         // path — a plain open, a failed open, a rollback, a snapshot or a parked session — can
         // leave a grant behind that the current scene never had.
         engine.freestyle_set_allow_scripts(state.freestyle_scripts_trusted);
+        // Nested script.run calls fold into the outer operation: they neither bump the
+        // public revision nor carry their own render budget. The outer run's values are
+        // restored when this call returns.
+        let nested = handlers::script::in_script();
+        let previous_budget = render_executor::set_task_budget(admitted.render_budget);
         let spec = specs.get(cmd).expect("admitted commands have a spec");
         let handler = self.handlers[cmd];
         let mut clean_params = admitted.params.clone();
@@ -259,6 +444,31 @@ impl HandlerRegistry {
         {
             ctx.state.producer_generation = ctx.state.producer_generation.wrapping_add(1);
         }
+        // Public revision: advance once per top-level operation that changes or may
+        // have left changes in the scene. A verified complete rollback (script.run /
+        // session.open details.rolled_back) leaves it untouched; explicit document
+        // replacement mints a new generation first so stale-generation guards can
+        // never match again. Reads and replays never advance it.
+        let rolled_back = result.as_ref().is_err_and(|error| {
+            error
+                .details
+                .as_ref()
+                .and_then(|details| details.get("rolled_back"))
+                .and_then(Value::as_bool)
+                == Some(true)
+        });
+        if !nested && !rolled_back {
+            let document_replace = matches!(cmd, "session.open" | "session.reset");
+            let may_have_changed = spec.mutating || spec.writes_scene(&clean_params);
+            if document_replace {
+                ctx.state.new_scene_generation();
+            }
+            if may_have_changed && ctx.state.bump_scene_revision().is_err() {
+                // Counter overflow: re-mint rather than wrap onto a replayable token.
+                ctx.state.new_scene_generation();
+                let _ = ctx.state.bump_scene_revision();
+            }
+        }
         match result {
             Ok(mut val) => {
                 if let Some(dirty) = take_dirty_override() {
@@ -299,9 +509,15 @@ impl HandlerRegistry {
                     }
                 }
                 ctx.state.command_count += 1;
+                if cmd == "session.save" {
+                    // A successful save ends any recovery-required episode: the work
+                    // now has a durable copy again.
+                    ctx.state.clear_recovery();
+                }
                 if ba_spec::accepts_detail(spec) && !compact::wants_detail(&clean_params) {
                     compact::compact(cmd, &clean_params, &mut val);
                 }
+                render_executor::set_task_budget(previous_budget);
                 Ok(val)
             }
             Err(e) => {
@@ -312,6 +528,7 @@ impl HandlerRegistry {
                 // the pre-command one would report a scene it did not leave (a failed open's new
                 // file marked clean, or an unrelated file marked dirty).
                 ctx.state.dirty = take_dirty_override().unwrap_or(prev_dirty);
+                render_executor::set_task_budget(previous_budget);
                 Err(e)
             }
         }

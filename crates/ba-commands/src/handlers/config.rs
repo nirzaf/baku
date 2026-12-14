@@ -49,6 +49,11 @@ pub const KEYS: &[&str] = &[
     "script_module_paths",
     "file_rollback_max_bytes",
     "tasks",
+    "render_setup_timeout_ms",
+    "render_first_frame_timeout_ms",
+    "render_encode_timeout_ms",
+    "render_active_timeout_ms",
+    "render_queue_timeout_ms",
 ];
 
 /// Host policy keys: machine-wide limits read only from the host config file. `config.set`
@@ -77,6 +82,14 @@ pub const ENV_KEYS: &[(&str, &str)] = &[
     ("BAKU_SCRIPT_MAX_SOURCE_BYTES", "script_max_source_bytes"),
     ("BAKU_SCRIPT_MODULE_PATHS", "script_module_paths"),
     ("BAKU_TASKS", "tasks"),
+    ("BAKU_RENDER_SETUP_TIMEOUT_MS", "render_setup_timeout_ms"),
+    (
+        "BAKU_RENDER_FIRST_FRAME_TIMEOUT_MS",
+        "render_first_frame_timeout_ms",
+    ),
+    ("BAKU_RENDER_ENCODE_TIMEOUT_MS", "render_encode_timeout_ms"),
+    ("BAKU_RENDER_ACTIVE_TIMEOUT_MS", "render_active_timeout_ms"),
+    ("BAKU_RENDER_QUEUE_TIMEOUT_MS", "render_queue_timeout_ms"),
 ];
 
 static PATH_OVERRIDE: RwLock<Option<PathBuf>> = RwLock::new(None);
@@ -153,15 +166,23 @@ pub fn load_config_from(path: PathBuf) -> (BaConfig, ConfigStatus) {
                 match serde_json::from_str::<BaConfig>(&text) {
                     // Host policy is fail-closed: an unacceptable value is reported and its
                     // defaults (3 residents, 4 GiB, 24 h) apply, never an unrestricted one.
-                    Ok(mut parsed) => match parsed.validate_host_policy() {
-                        Ok(()) => cfg = parsed,
-                        Err(reason) => {
+                    Ok(mut parsed) => {
+                        if let Err(reason) = parsed.validate_host_policy() {
                             parse_error =
                                 Some(format!("host policy: {reason}; host policy defaults apply"));
                             parsed.reset_host_policy();
-                            cfg = parsed;
                         }
-                    },
+                        if let Err(reason) = parsed.validate_render_budgets() {
+                            parse_error =
+                                Some(format!("render budgets: {reason}; render budgets disabled"));
+                            parsed.render_setup_timeout_ms = 0;
+                            parsed.render_first_frame_timeout_ms = 0;
+                            parsed.render_encode_timeout_ms = 0;
+                            parsed.render_active_timeout_ms = 0;
+                            parsed.render_queue_timeout_ms = 0;
+                        }
+                        cfg = parsed;
+                    }
                     Err(e) => parse_error = Some(e.to_string()),
                 }
             }
@@ -239,6 +260,11 @@ fn parse_env_value(key: &str, raw: &str) -> Option<Value> {
         | "gpu_slots"
         | "gpu_min_free_mib"
         | "script_max_source_bytes"
+        | "render_setup_timeout_ms"
+        | "render_first_frame_timeout_ms"
+        | "render_encode_timeout_ms"
+        | "render_active_timeout_ms"
+        | "render_queue_timeout_ms"
         | "file_rollback_max_bytes" => raw.trim().parse::<u64>().ok().map(|n| json!(n)),
         "gpu" => ba_protocol::GpuMode::parse(raw).map(ba_protocol::GpuMode::to_json),
         "gpu_slots_for_cpu_renders" | "tasks" => match raw.trim().to_ascii_lowercase().as_str() {
@@ -338,6 +364,26 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
         "default_timeout_ms" => cfg.default_timeout_ms = as_number(key, value, 1, 86_400_000)?,
         "idle_shutdown_secs" => cfg.idle_shutdown_secs = as_number(key, value, 0, 604_800)?,
         "render_stall_secs" => cfg.render_stall_secs = as_number(key, value, 0, 86_400)?,
+        "render_setup_timeout_ms" => {
+            cfg.render_setup_timeout_ms =
+                as_number(key, value, 0, ba_protocol::config::RENDER_BUDGET_MS_CEILING)?
+        }
+        "render_first_frame_timeout_ms" => {
+            cfg.render_first_frame_timeout_ms =
+                as_number(key, value, 0, ba_protocol::config::RENDER_BUDGET_MS_CEILING)?
+        }
+        "render_encode_timeout_ms" => {
+            cfg.render_encode_timeout_ms =
+                as_number(key, value, 0, ba_protocol::config::RENDER_BUDGET_MS_CEILING)?
+        }
+        "render_active_timeout_ms" => {
+            cfg.render_active_timeout_ms =
+                as_number(key, value, 0, ba_protocol::config::RENDER_BUDGET_MS_CEILING)?
+        }
+        "render_queue_timeout_ms" => {
+            cfg.render_queue_timeout_ms =
+                as_number(key, value, 0, ba_protocol::config::RENDER_BUDGET_MS_CEILING)?
+        }
         "log_level" => {
             cfg.log_level = as_choice(key, value, &["trace", "debug", "info", "warn", "error"])?
         }
@@ -427,7 +473,7 @@ pub fn parse_updates(params: &Value) -> Result<BTreeMap<String, Value>, CommandE
                 format!("config.{} is host policy and read-only to sessions", key),
             )
             .with_hint(
-                "Set max_gpu_sessions, max_parked_bytes and parked_ttl_secs in the host config file (config.json) on the machine that owns the GPU; a session cannot raise a machine-wide limit. persist does not change that.",
+                "Set the host policy keys (max_gpu_sessions, max_parked_bytes, parked_ttl_secs, retention_mode, host_min_available_mib, operation_max_records, operation_max_bytes) in the host config file (config.json) on the machine that owns the GPU; a session cannot raise a machine-wide limit. persist does not change that.",
             ));
         }
         if !KEYS.contains(&key.as_str()) {

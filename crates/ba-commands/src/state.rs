@@ -52,6 +52,23 @@ pub struct SessionState {
     /// Changes on a scene write or restart. A producer that observed an intervening
     /// revision may not publish even if the final scene digest matches again.
     pub(crate) producer_generation: u64,
+    /// Retention mode captured when this logical session was created (host config
+    /// `retention_mode` at creation, then persisted in checkpoint metadata). Later
+    /// host-default changes apply to new sessions only and never downgrade this one.
+    pub retention_mode: ba_protocol::RetentionMode,
+    /// Public scene generation for guarded live mutations: an opaque identity that
+    /// survives a verified exact park/wake handoff and is minted fresh on explicit
+    /// document replacement or non-exact crash restoration. Separate from
+    /// `producer_generation` (producer-cache invalidation) and from `Request.id`.
+    pub scene_generation: String,
+    /// Public scene revision counter within `scene_generation`: checked, advanced once
+    /// per top-level operation that changes or may have left changes in the scene.
+    pub scene_revision: u64,
+    /// Recovery after a refused project-mode idle checkpoint: the author and its owned
+    /// scratch stay live, and `session.info` reports why parking is required instead
+    /// of claiming a recovery copy exists.
+    pub recovery_required: bool,
+    pub recovery_reason: Option<String>,
     pub command_count: u64,
     pub dirty: bool,
     /// Whether the Freestyle style scripts this scene carries may run. It belongs to the scene,
@@ -79,6 +96,18 @@ pub struct SessionState {
     pub extensions_project: Option<PathBuf>,
 }
 
+/// Mint a public scene generation: 16 hex chars from a fresh hash seed, time and the
+/// session id. Collisions with a previous generation of the same session are avoided
+/// by construction here (fresh RandomState per mint); the counter restarts at 0 under
+/// the new generation, so an old token can never accidentally match again.
+fn mint_scene_generation(session_id: &str) -> String {
+    let hashed = std::hash::BuildHasher::hash_one(
+        &std::hash::RandomState::new(),
+        (session_id, std::time::SystemTime::now(), std::process::id()),
+    );
+    format!("{hashed:016x}")
+}
+
 /// This process's own dir for `session_id` in `scratch`: `<scratch>/<session>-<pid>`. It holds
 /// the session's snapshots and auto-named renders, and Blender's session temp dir (ba-daemon points
 /// TMPDIR here). The process owns it as an [`OwnedDir`]: removed at a clean exit; a killed
@@ -103,6 +132,7 @@ impl SessionState {
     }
 
     fn with_dir(session_id: String, scratch_dir: PathBuf, scratch_owner: Option<OwnedDir>) -> Self {
+        let scene_generation = mint_scene_generation(&session_id);
         Self {
             session_id,
             started_at: Instant::now(),
@@ -114,6 +144,11 @@ impl SessionState {
                 &std::hash::RandomState::new(),
                 std::time::SystemTime::now(),
             ),
+            retention_mode: ba_protocol::RetentionMode::Project,
+            scene_generation,
+            scene_revision: 0,
+            recovery_required: false,
+            recovery_reason: None,
             command_count: 0,
             inputs: Default::default(),
             mirror: Default::default(),
@@ -133,6 +168,71 @@ impl SessionState {
             file_run: None,
             extensions_project: None,
         }
+    }
+
+    /// Capture the host retention mode for this logical session. Callers invoke this
+    /// once when the session is created (daemon start); checkpoint restores overwrite
+    /// it only from metadata recorded by an earlier incarnation of this session, so a
+    /// later host-default change never downgrades an existing protected checkpoint.
+    pub fn capture_retention_mode(&mut self, mode: ba_protocol::RetentionMode) {
+        self.retention_mode = mode;
+    }
+
+    /// The current public revision token (`<generation>:<counter>`) clients pass as
+    /// `operation.expected_revision` to guard a live mutation.
+    pub fn public_revision(&self) -> String {
+        format!("{}:{}", self.scene_generation, self.scene_revision)
+    }
+
+    /// Advance the public revision once. Err on counter overflow (the generation must
+    /// be re-minted, never wrapped back to a counter a guarded client could replay).
+    pub fn bump_scene_revision(&mut self) -> Result<String, String> {
+        self.scene_revision = self
+            .scene_revision
+            .checked_add(1)
+            .ok_or_else(|| "scene revision counter overflow".to_string())?;
+        Ok(self.public_revision())
+    }
+
+    /// Start a new public generation (explicit document replacement, or a crash
+    /// restoration whose exact continuity cannot be proven). Counters of the old
+    /// generation can never match again because the generation itself changed.
+    pub fn new_scene_generation(&mut self) {
+        self.scene_generation = mint_scene_generation(&self.session_id);
+        self.scene_revision = 0;
+    }
+
+    /// Check an `expected_revision` guard against the live revision. The error names
+    /// the expected and actual tokens; callers map it to `INVALID_STATE` with
+    /// `details.reason = "revision_conflict"`.
+    pub fn check_expected_revision(&self, expected: &str) -> Result<(), String> {
+        let want = ba_supervisor::operations::Revision::parse(expected)?;
+        if want.generation != self.scene_generation {
+            return Err(format!(
+                "generation mismatch: expected {expected}, actual {}",
+                self.public_revision()
+            ));
+        }
+        if want.counter != self.scene_revision {
+            return Err(format!(
+                "revision mismatch: expected {expected}, actual {}",
+                self.public_revision()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Flag that this session requires recovery attention (a refused project-mode idle
+    /// checkpoint left the live author as the only copy). Cleared by a successful
+    /// save/checkpoint.
+    pub fn note_recovery_required(&mut self, reason: impl Into<String>) {
+        self.recovery_required = true;
+        self.recovery_reason = Some(reason.into());
+    }
+
+    pub fn clear_recovery(&mut self) {
+        self.recovery_required = false;
+        self.recovery_reason = None;
     }
 
     /// The directory of the kept file states.
@@ -1060,5 +1160,64 @@ mod tests {
         assert!(restored.snapshots.is_empty());
         assert!(restored.snapshot_order.is_empty());
         assert_eq!(restored.snapshot_seq, 0);
+    }
+
+    #[test]
+    fn public_revision_guards_generation_and_counter() {
+        let mut state = state_in(TempDir::new("revision").path(), "revision-session");
+        let token = state.public_revision();
+        assert!(state.check_expected_revision(&token).is_ok());
+
+        let bumped = state.bump_scene_revision().unwrap();
+        assert_eq!(bumped.rsplit(':').next().unwrap(), "1");
+        assert!(
+            state.check_expected_revision(&token).is_err(),
+            "stale counter must refuse"
+        );
+        assert!(state.check_expected_revision(&bumped).is_ok());
+
+        let old_generation = state.scene_generation.clone();
+        state.new_scene_generation();
+        assert_ne!(state.scene_generation, old_generation);
+        assert_eq!(state.scene_revision, 0);
+        assert!(
+            state.check_expected_revision(&bumped).is_err(),
+            "a stale-generation token must refuse after replacement"
+        );
+        assert!(
+            state
+                .check_expected_revision(&state.public_revision())
+                .is_ok()
+        );
+
+        // Malformed tokens are validation errors, not conflicts.
+        let err = state.check_expected_revision("bogus").unwrap_err();
+        assert!(err.starts_with("VALIDATION_ERROR"), "{err}");
+    }
+
+    #[test]
+    fn retention_mode_is_captured_not_rederived() {
+        let mut state = state_in(TempDir::new("retention").path(), "retention-session");
+        assert_eq!(state.retention_mode, ba_protocol::RetentionMode::Project);
+        state.capture_retention_mode(ba_protocol::RetentionMode::Scratch);
+        assert_eq!(state.retention_mode, ba_protocol::RetentionMode::Scratch);
+        // A later host-default change does not call capture again: the captured
+        // mode stands until a checkpoint restore deliberately overwrites it.
+        assert_eq!(state.retention_mode, ba_protocol::RetentionMode::Scratch);
+    }
+
+    #[test]
+    fn recovery_flag_round_trips_until_cleared() {
+        let mut state = state_in(TempDir::new("recovery").path(), "recovery-session");
+        assert!(!state.recovery_required);
+        state.note_recovery_required("SESSION_CAPACITY: parking budget exhausted");
+        assert!(state.recovery_required);
+        assert_eq!(
+            state.recovery_reason.as_deref(),
+            Some("SESSION_CAPACITY: parking budget exhausted")
+        );
+        state.clear_recovery();
+        assert!(!state.recovery_required);
+        assert!(state.recovery_reason.is_none());
     }
 }

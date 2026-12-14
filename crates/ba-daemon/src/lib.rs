@@ -448,6 +448,10 @@ pub fn serve_with_setup(
 
     let queue = Arc::new(JobQueue::new(opts.max_jobs_retained));
     let mut state = ba_commands::SessionState::in_dir(&opts.session_id, scratch);
+    // Capture the host retention mode for this logical session at creation. A
+    // checkpoint restore below overwrites it only from metadata this session
+    // recorded earlier, so a later host-default change cannot downgrade it.
+    state.capture_retention_mode(started.0.retention_mode);
     // The lifetime flock is already exclusive. Leave the verified payload
     // intact on every failed load or process death up to the ready boundary.
     if let Some((dir, meta)) = &mut restore {
@@ -511,6 +515,7 @@ pub fn serve_with_setup(
         opts.gpu,
         parked_gpu,
         unclaimed_lease,
+        opts.runtime_root.clone(),
     ));
     ba_commands::handlers::jobs::install_backend(Arc::new(DaemonBackend::new(queue)));
 

@@ -222,39 +222,72 @@ fn processes(query: ProcessQuery, handle: Device) -> Option<Vec<ProcessInfo>> {
     }
 }
 
-/// VRAM in MiB per process (graphics and compute) on every GPU, or None when the [`backend`]
-/// cannot measure it. A process on several GPUs, or listed as both graphics and compute, is
-/// counted once per GPU at its larger reading.
-pub fn process_vram_mib() -> Option<HashMap<u32, u64>> {
+/// Per-device VRAM in MiB per process (one map per GPU index), or None when the
+/// measurement cannot be proven complete: a backend that cannot be loaded, a failed
+/// device handle, a missing process query, or a failed per-device query all make the
+/// whole reading unknown. A successfully empty process list is `Some` with an empty
+/// map for that device — never confused with a failed query.
+fn process_vram_indexed() -> Option<Vec<HashMap<u32, u64>>> {
     let nvml = nvml()?;
     let mut count: c_uint = 0;
     if unsafe { (nvml.device_count)(&mut count) } != NVML_SUCCESS {
         return None;
     }
-    let mut out = HashMap::new();
+    let mut devices = Vec::new();
+    let mut complete = true;
     for index in 0..count {
         let Some(handle) = device(nvml, index) else {
+            complete = false;
+            devices.push(HashMap::new());
             continue;
         };
         let mut on_device: HashMap<u32, u64> = HashMap::new();
-        for query in [nvml.graphics_processes, nvml.compute_processes]
+        let queries: Vec<ProcessQuery> = [nvml.graphics_processes, nvml.compute_processes]
             .into_iter()
             .flatten()
-        {
-            for info in processes(query, handle).unwrap_or_default() {
-                if info.used_gpu_memory == NOT_AVAILABLE {
-                    continue;
+            .collect();
+        if queries.is_empty() {
+            complete = false;
+        }
+        for query in queries {
+            match processes(query, handle) {
+                Some(infos) => {
+                    for info in infos {
+                        if info.used_gpu_memory == NOT_AVAILABLE {
+                            continue;
+                        }
+                        let mib = info.used_gpu_memory / MIB;
+                        let entry = on_device.entry(info.pid).or_insert(0);
+                        *entry = (*entry).max(mib);
+                    }
                 }
-                let mib = info.used_gpu_memory / MIB;
-                let entry = on_device.entry(info.pid).or_insert(0);
-                *entry = (*entry).max(mib);
+                None => complete = false,
             }
         }
+        devices.push(on_device);
+    }
+    complete.then_some(devices)
+}
+
+/// VRAM in MiB per process (graphics and compute) on every GPU, summed across devices
+/// (a process on several GPUs contributes its per-device larger reading from each), or
+/// None when the measurement is not proven complete (see `process_vram_indexed`).
+/// For admission against one device's capacity use [`process_vram_mib_first_device`]:
+/// a cross-device total must never be subtracted from a single device's free memory.
+pub fn process_vram_mib() -> Option<HashMap<u32, u64>> {
+    let mut out = HashMap::new();
+    for on_device in process_vram_indexed()? {
         for (pid, mib) in on_device {
             *out.entry(pid).or_insert(0) += mib;
         }
     }
     Some(out)
+}
+
+/// VRAM in MiB per process on the first GPU only (the device [`query_gpu_memory`]
+/// scopes admission to), or None when unmeasurable or incomplete.
+pub fn process_vram_mib_first_device() -> Option<HashMap<u32, u64>> {
+    process_vram_indexed()?.into_iter().next()
 }
 
 /// The NVIDIA driver's version string and the CUDA driver API version it provides (for example

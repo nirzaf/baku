@@ -671,8 +671,46 @@ impl SessionManager {
     /// Remove every snapshot dir of the session whose owner is gone; only while its lock is
     /// released.
     fn remove_scratch_dirs(&self, session_id: &str) {
+        if self.renderer_cleanup_pending(session_id) {
+            // A renderer outlived its author's reaping bound under a cleanup
+            // lease: its scratch/staging stays protected through author exit,
+            // and the incomplete cleanup is reported instead of swept.
+            eprintln!(
+                "[baku] warning: renderer cleanup for '{session_id}' is incomplete (renderer still retained under its cleanup lease); its scratch dirs are retained"
+            );
+            return;
+        }
         for dir in session_scratch_dirs(&self.scratch(), session_id) {
             remove_unowned_dir(&dir);
+        }
+    }
+
+    /// Reconcile the renderer's cleanup lease for `session_id`: true while the
+    /// retained renderer cannot be proven exited. Identity is the lease's
+    /// recorded renderer pid under its author, checked with
+    /// [`crate::resources::pid_state`] — never a bare pid guess: only a proven
+    /// dead renderer clears the lease.
+    fn renderer_cleanup_pending(&self, session_id: &str) -> bool {
+        let path = self
+            .runtime_root
+            .join(format!("renderer-cleanup-{session_id}.json"));
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return false;
+        };
+        let Ok(lease) = serde_json::from_str::<serde_json::Value>(&text) else {
+            // An unreadable lease retains, never deletes.
+            return true;
+        };
+        let pid = lease
+            .get("renderer_pid")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|pid| u32::try_from(pid).ok());
+        match pid.map(crate::resources::pid_state) {
+            Some(crate::resources::PidState::Dead) => {
+                let _ = std::fs::remove_file(&path);
+                false
+            }
+            _ => pid.is_some(),
         }
     }
 
