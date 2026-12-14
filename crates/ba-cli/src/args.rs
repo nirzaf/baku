@@ -82,6 +82,8 @@ pub enum Invocation {
     #[cfg(feature = "farm")]
     Worker(Vec<String>),
     Mcp(McpArgs),
+    /// "ba doctor": passive capability report (never starts a daemon).
+    Doctor(Vec<String>),
     Run {
         cmd: String,
         args: Vec<String>,
@@ -336,6 +338,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         "worker" => Invocation::Worker(rest),
         "script" => script_invocation(rest)?,
         "mcp" => Invocation::Mcp(parse_mcp_args(&rest)?),
+        "doctor" => Invocation::Doctor(rest),
         "version" => Invocation::Version,
         "job" => {
             let (sub, tail) = rest.split_first().ok_or_else(|| {
@@ -428,6 +431,13 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
             "Usage: ba daemon <start|stop|status|restart|list> [NAME] [--session NAME] [--all]\n\n",
             "Manage session daemons: start, stop, restart or report one session (NAME or\n",
             "--session, default \"default\"), list every session, or stop them all with --all.\n"
+        ),
+        "doctor" => concat!(
+            "Usage: ba doctor [--json] [--require CAPABILITY]...\n\n",
+            "Passive capability report: starts no daemon, creates no scene, renders nothing,\n",
+            "installs nothing and changes no configuration. With an explicit --session it\n",
+            "only probes that already-running session. --require exits 5 unless the named\n",
+            "capability is demonstrably available (unknown names exit 2).\n"
         ),
         "session.list" => concat!(
             "Usage: ba session.list [--pretty]\n\n",
